@@ -15,14 +15,25 @@ from .widgets import BUTTONS, LABELS
 
 INPUTS = {**LABELS, "up": "D-pad up", "down": "D-pad down", "left": "D-pad left",
           "right": "D-pad right", "lt": "LT", "rt": "RT"}
-KINDS = [  # title, action prefix, example
-    ("Press keys / mouse button", "keys:", "super+1, volumeup, mouseleft"),
-    ("Rapid-fire a pad button", "turbo:pad:", "a"),
-    ("Rapid-fire a key / mouse button", "turbo:keys:", "mouseleft"),
-    ("Press pad buttons", "pad:", "a+b"),
-    ("Macro", "macro:", "pad:a/50,wait/100,keys:ctrl+c/50   (milliseconds)"),
-    ("Run a command (see Automation)", "run:", "terminal"),
-    ("Toggle desktop mode", "desktop", ""),
+# title, action ({text} = what is typed, {button} = the pressed button), hint
+CHOICES = [
+    ("Volume up", "keys:volumeup", ""),
+    ("Volume down", "keys:volumedown", ""),
+    ("Mute", "keys:mute", ""),
+    ("Play / pause", "keys:playpause", ""),
+    ("Next song", "keys:nextsong", ""),
+    ("Previous song", "keys:previoussong", ""),
+    ("Screenshot key (PrtSc)", "keys:print", ""),
+    ("Escape", "keys:esc", ""),
+    ("Enter", "keys:enter", ""),
+    ("Left click", "keys:mouseleft", ""),
+    ("Right click", "keys:mouseright", ""),
+    ("Super key", "keys:super", ""),
+    ("Rapid-fire this button", "turbo:pad:{button}", ""),
+    ("Turn mouse mode on / off", "desktop", ""),
+    ("Type a key combination…", "keys:{text}", "e.g. super+1  or  ctrl+c"),
+    ("Open a program…", "run:{text}", "the command, e.g. firefox or kitty"),
+    ("Macro or other (advanced)…", "{text}", "e.g. macro:pad:a/50,wait/100,pad:b/50"),
 ]
 ACTION = re.compile(r"[a-z0-9_:+/,]{1,190}")
 RECOMMENDED = {  # nothing here is active until you ask for it
@@ -40,12 +51,29 @@ def chord_title(chord):
     return " + ".join(INPUTS.get(p, p) for p in chord.split("+"))
 
 
-def action_title(action):
-    for title, prefix, _ in KINDS:
-        if action.startswith(prefix):
-            rest = action[len(prefix):]
-            return f"{title}: {rest}" if rest else title
+def action_title(action, commands):
+    for title, template, _ in CHOICES:
+        if action == template:
+            return title
+    if action.startswith("turbo:pad:"):
+        return f"Rapid-fire {chord_title(action[10:])}"
+    if action.startswith("run:"):
+        return f"Open: {commands.get(action[4:], action[4:])}"
+    if action.startswith("keys:"):
+        return f"Keys: {action[5:]}"
     return action
+
+
+def command_name(command, commands):
+    """The short name the daemon knows a command by."""
+    for name, existing in commands.items():
+        if existing == command:
+            return name
+    stem = re.sub(r"[^a-z0-9]+", "_", command.split()[0].lower()).strip("_")[:24] or "cmd"
+    name, n = stem, 2
+    while name in commands:
+        name, n = f"{stem}_{n}", n + 1
+    return name
 
 
 def table(headers):
@@ -82,14 +110,14 @@ class ShortcutsPage(QWidget):
         self.sliders = {}
         outer = QVBoxLayout(self)
 
-        frame, layout = card("Desktop mode")
-        self.desktop = QCheckBox("Use the pad as mouse and keyboard now")
+        frame, layout = card("Mouse mode")
+        self.desktop = QCheckBox("Use the controller as a mouse and keyboard now")
         self.desktop.toggled.connect(partial(settings.set, "desktop"))
         layout.addWidget(self.desktop)
         layout.addWidget(label(
             "Left stick moves the pointer, right stick scrolls, A/B/X click, Y is "
-            "Super, D-pad arrows, Start Enter, Select Esc, triggers volume. Change "
-            "these below. Games see an idle pad meanwhile.", "muted", wrap=True))
+            "Super, D-pad arrows, Start Enter, Select Esc, triggers volume. Games "
+            "ignore the pad meanwhile.", "muted", wrap=True))
         form = QFormLayout()
         for key, title, low, high, value in (
                 ("mouse_speed", "Pointer speed (pixels/s)", 200, 4000, 1200),
@@ -102,51 +130,45 @@ class ShortcutsPage(QWidget):
         layout.addLayout(form)
         outer.addWidget(frame)
 
-        frame, layout = card("Shortcuts, rapid-fire and macros")
-        self.layer = QComboBox()
-        self.layer.addItem("In games", "bind")
-        self.layer.addItem("In desktop mode", "desk")
-        self.layer.setAccessibleName("Where the shortcuts apply")
-        self.layer.currentIndexChanged.connect(lambda _i: self.show_settings(settings.values))
-        layout.addLayout(row(label("Show"), self.layer))
-        self.table = table(["Buttons", "Does"])
-        layout.addWidget(self.table)
-        layout.addLayout(row(button("Remove selected", self.remove),
-                             button("Add recommended shortcuts", self.recommend)))
-
-        self.modifier, self.trigger = QComboBox(), QComboBox()
-        self.modifier.addItem("(no held button)", "")
+        frame, layout = card("Button shortcuts")
+        layout.addWidget(label("Make a button do something extra.", "muted"))
+        self.trigger, self.modifier, self.kind = QComboBox(), QComboBox(), QComboBox()
+        self.modifier.addItem("nothing", "")
         for name, title in INPUTS.items():
-            self.modifier.addItem(f"Hold {title}", name)
+            self.modifier.addItem(title, name)
             self.trigger.addItem(title, name)
-        self.kind = QComboBox()
-        for title, prefix, example in KINDS:
-            self.kind.addItem(title, (prefix, example))
+        for title, template, hint in CHOICES:
+            self.kind.addItem(title, (template, hint))
         self.kind.currentIndexChanged.connect(self.kind_changed)
         self.value = QLineEdit()
-        self.value.setAccessibleName("Action details")
-        for w, name in ((self.modifier, "Held button"), (self.trigger, "Pressed button"),
-                        (self.kind, "Action")):
-            w.setAccessibleName(name)
-        layout.addLayout(row(self.modifier, label("press"), self.trigger))
-        layout.addLayout(row(self.kind))
-        layout.addWidget(self.value)
-        layout.addLayout(row(button("Add shortcut", self.add)))
-        layout.addWidget(label(
-            "A held button reaches games only as a short tap when you let go "
-            "without using it. Key names: a-z, 0-9, f1-f24, enter esc space tab up "
-            "down left right ctrl shift alt super volumeup volumedown mute "
-            "playpause nextsong print mouseleft mouseright mousemiddle.",
-            "muted", wrap=True))
+        self.value.setAccessibleName("Keys or command")
+        form = QFormLayout()
+        for title, w in (("When I press", self.trigger),
+                         ("while holding", self.modifier), ("do this", self.kind)):
+            w.setAccessibleName(title)
+            form.addRow(title, w)
+        form.addRow("", self.value)
+        layout.addLayout(form)
+        layout.addLayout(row(button("Add shortcut", self.add),
+                             button("Add the recommended set", self.recommend)))
+        self.layer = QComboBox()
+        self.layer.addItem("In games", "bind")
+        self.layer.addItem("In mouse mode", "desk")
+        self.layer.setAccessibleName("Where the shortcuts apply")
+        self.layer.currentIndexChanged.connect(lambda _i: self.show_settings(settings.values))
+        layout.addLayout(row(label("Your shortcuts"), self.layer))
+        self.table = table(["Buttons", "Does"])
+        layout.addWidget(self.table)
+        layout.addLayout(row(button("Remove selected", self.remove)))
         outer.addWidget(frame)
         outer.addStretch()
         self.kind_changed()
         settings.listeners.append(self.show_settings)
 
     def kind_changed(self, _index=None):
-        prefix, example = self.kind.currentData()
-        self.value.setEnabled(prefix != "desktop")
-        self.value.setPlaceholderText(f"e.g. {example}" if example else "")
+        template, hint = self.kind.currentData()
+        self.value.setVisible("{text}" in template)
+        self.value.setPlaceholderText(hint)
 
     def show_settings(self, values):
         with QSignalBlocker(self.desktop):
@@ -157,7 +179,8 @@ class ShortcutsPage(QWidget):
                     control.setValue(int(values[key]))
                 box.layout().itemAt(1).widget().setText(values[key])
         layer = self.layer.currentData() + "."
-        rows = [(k, chord_title(k[len(layer):]), action_title(v))
+        commands = agent.load_config()["commands"]
+        rows = [(k, chord_title(k[len(layer):]), action_title(v, commands))
                 for k, v in values.items() if k.startswith(layer) and v != "none"]
         keys = [(r[0], r[1], r[2]) for r in rows]
         if keys != getattr(self, "shown", None):   # keep the selection otherwise
@@ -165,16 +188,35 @@ class ShortcutsPage(QWidget):
             fill(self.table, rows)
 
     def add(self):
-        prefix, _ = self.kind.currentData()
-        value = self.value.text().strip().lower().replace(" ", "")
-        action = prefix if prefix == "desktop" else prefix + value
-        parts = [p for p in (self.modifier.currentData(), self.trigger.currentData()) if p]
+        template, _ = self.kind.currentData()
+        trigger, modifier = self.trigger.currentData(), self.modifier.currentData()
+        parts = [p for p in (modifier, trigger) if p]
         if len(set(parts)) != len(parts):
             return self.notify("Choose two different buttons.")
-        if (prefix != "desktop" and not value) or not ACTION.fullmatch(action):
-            return self.notify("Fill in what the shortcut should do.")
+        if "{button}" in template and trigger not in BUTTONS:
+            return self.notify("Rapid-fire works on buttons, not the D-pad or triggers.")
+        text = self.value.text().strip()
+        if "{text}" in template and not text:
+            return self.notify("Fill in the box under “do this” first.")
+        config = None
+        if template.startswith("run:"):
+            config = agent.load_config()
+            name = command_name(text, config["commands"])
+            config["commands"][name] = text
+            text = name
+        else:
+            text = text.lower().replace(" ", "")
+        action = template.replace("{text}", text).replace("{button}", trigger)
+        if not ACTION.fullmatch(action):
+            return self.notify("Use only letters, numbers and + between keys.")
+        if config:
+            try:
+                agent.save_config(config)
+            except OSError as error:
+                return self.notify(str(error))
         # the daemon checks names and answers with an error if one is unknown
-        self.settings.set(f"{self.layer.currentData()}.{'+'.join(parts)}", action, now=True)
+        layer = self.layer.currentData()
+        self.settings.set(f"{layer}.{'+'.join(parts)}", action, now=True)
 
     def remove(self):
         key = selected(self.table)
@@ -185,7 +227,7 @@ class ShortcutsPage(QWidget):
         for key, action in RECOMMENDED.items():
             self.settings.set(key, action)
         self.settings.flush()
-        self.notify("Added. Hold Select and press Start to toggle desktop mode.")
+        self.notify("Added. Hold Select and press Start to switch mouse mode on or off.")
 
 
 class AutomationPage(QWidget):
@@ -195,17 +237,16 @@ class AutomationPage(QWidget):
         self.config = agent.load_config()
         outer = QVBoxLayout(self)
 
-        frame, layout = card("Helper")
+        frame, layout = card("Background helper")
         self.state = label(wrap=True)
         layout.addWidget(self.state)
         layout.addWidget(label(
-            "Profiles by application, commands and buzzing need a small helper "
-            "running as you. This app starts it. To start it at login, add to "
-            "hyprland.conf:  exec-once = ~/.local/bin/shanwan-agent", "muted", wrap=True))
+            "A small helper does the things on this page, and opens programs for "
+            "shortcuts. This app starts it for you.", "muted", wrap=True))
         outer.addWidget(frame)
 
-        frame, layout = card("Profile per application (Hyprland)")
-        self.rules = table(["Window class contains", "Profile"])
+        frame, layout = card("Switch settings per app")
+        self.rules = table(["When this app is in front", "use this profile"])
         layout.addWidget(self.rules)
         self.app = QLineEdit(placeholderText="e.g. steam_app, mpv, firefox")
         self.app.setAccessibleName("Window class")
@@ -213,16 +254,16 @@ class AutomationPage(QWidget):
         self.profile.setAccessibleName("Profile for that window")
         layout.addLayout(row(self.app, self.profile, stretch=False))
         layout.addLayout(row(button("Add rule", self.add_rule),
-                             button("Use focused window in 3 s", self.pick),
+                             button("Pick the app I click (3 s)", self.pick),
                              button("Remove selected", self.remove_rule)))
         self.default = QComboBox()
         self.default.setAccessibleName("Profile for all other windows")
         self.default.activated.connect(self.set_default)
         layout.addLayout(row(label("All other windows"), self.default))
-        layout.addWidget(label("Make profiles on the Mapping page first.", "muted"))
+        layout.addWidget(label("First save a profile on the Buttons page.", "muted"))
         outer.addWidget(frame)
 
-        frame, layout = card("Commands for shortcuts")
+        frame, layout = card("Programs your shortcuts open")
         self.commands = table(["Name", "Command"])
         layout.addWidget(self.commands)
         self.name = QLineEdit(placeholderText="name, e.g. terminal")
@@ -234,8 +275,8 @@ class AutomationPage(QWidget):
                              button("Remove selected", self.remove_command)))
         outer.addWidget(frame)
 
-        frame, layout = card("Buzz")
-        self.notifications = QCheckBox("Buzz the pad for desktop notifications")
+        frame, layout = card("Vibrate for alerts")
+        self.notifications = QCheckBox("Vibrate when a desktop notification arrives")
         self.notifications.toggled.connect(self.set_notify)
         layout.addWidget(self.notifications)
         self.pattern = QLineEdit("double")

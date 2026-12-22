@@ -11,11 +11,12 @@ from PySide6.QtGui import QFontDatabase, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFormLayout, QFrame, QGridLayout,
     QHBoxLayout, QInputDialog, QLabel, QListWidget, QMainWindow, QPlainTextEdit,
-    QPushButton, QScrollArea, QSlider, QSpinBox, QStackedWidget, QVBoxLayout,
-    QWidget)
+    QPushButton, QScrollArea, QSlider, QSpinBox, QStackedWidget, QTabWidget,
+    QVBoxLayout, QWidget)
 
 from . import profiles, theme
 from .pages import AutomationPage, ShortcutsPage
+from .simple import HomePage, apply_layout, stick_choice
 from .client import SOCKET, Client
 from .ui import button, card, label, row, slider
 from .widgets import BUTTONS, LABELS, CurveView, PadView, StickView, TriggerBar
@@ -111,7 +112,6 @@ class Dashboard(QWidget):
             ("Bridge service", ["State", "PID", "Running for", "Control socket"]),
             ("Physical controller", ["Connection", "USB", "Event node", "hidraw node"]),
             ("Virtual controller", ["Name", "ID", "Event node"]),
-            ("Not supported", ["LED / player lights", "Mode switching", "Home button"]),
         ]
         for i, (title, names) in enumerate(cards):
             frame, layout = card(title)
@@ -124,11 +124,6 @@ class Dashboard(QWidget):
             layout.addLayout(form)
             layout.addStretch()
             grid.addWidget(frame, i // 2, i % 2)
-        grid.setRowStretch(2, 1)
-        for name, text in (("LED / player lights", "Protocol unknown; nothing is sent"),
-                           ("Mode switching", "Protocol unknown"),
-                           ("Home button", "Not seen from this pad by the bridge")):
-            self.fields["Not supported", name].setText(text)
 
     def set(self, title, name, text):
         self.fields[title, name].setText(text)
@@ -243,7 +238,7 @@ class RumblePage(QWidget):
             button("Pulse 3x", partial(self.play, [(255, 255, 250), (0, 0, 200)] * 3))))
         outer.addWidget(frame)
 
-        frame, layout = card("Rumble strength in games")
+        frame, layout = card("Vibration strength in games")
         self.strength, box = slider(0, 100, 100, "Game rumble strength, percent")
         layout.addWidget(box)
         layout.addWidget(label("Scales what games ask for. The tester above is not scaled.",
@@ -293,7 +288,7 @@ class MappingPage(QWidget):
         self.notify = notify
         outer = QVBoxLayout(self)
 
-        frame, layout = card("Button mapping")
+        frame, layout = card("What each button does in games")
         grid = QGridLayout()
         grid.addWidget(label("Physical button", "muted"), 0, 0)
         grid.addWidget(label("Games see", "muted"), 0, 1)
@@ -312,14 +307,15 @@ class MappingPage(QWidget):
         grid.setColumnStretch(2, 1)
         layout.addLayout(grid)
         layout.addLayout(row(
-            button("Swap A / B", partial(self.swap, "a", "b")),
-            button("Swap X / Y", partial(self.swap, "x", "y")),
-            button("Reset buttons", self.reset)))
+            button("Swap A and B", partial(apply_layout, settings, "A and B swapped")),
+            button("Nintendo style", partial(apply_layout, settings,
+                                             "Nintendo style (A/B and X/Y swapped)")),
+            button("Back to standard", self.reset)))
         layout.addWidget(label("Changes apply immediately and are kept after a restart.",
                                "muted"))
         outer.addWidget(frame)
 
-        frame, layout = card("Profiles (buttons, tuning and rumble strength)")
+        frame, layout = card("Profiles: save all your settings under a name")
         self.profile = QComboBox()
         self.profile.setMinimumWidth(220)
         self.profile.setAccessibleName("Profile")
@@ -409,6 +405,17 @@ class TuningPage(QWidget):
         self.grid = grid = QGridLayout()
         grid.setSpacing(14)
         self.cards, self.columns = [], 2
+        self.advanced = []
+
+        frame, layout = card("How should the sticks feel?")
+        layout.addLayout(row(stick_choice(settings)))
+        layout.addWidget(label("Pick one and try the sticks: the blue dot is what "
+                               "the game gets.", "muted", wrap=True))
+        self.show_advanced = QCheckBox("Show fine-tuning sliders")
+        self.show_advanced.toggled.connect(
+            lambda on: [w.setVisible(on) for w in self.advanced])
+        layout.addWidget(self.show_advanced)
+        outer.addWidget(frame)
 
         self.sticks, self.curves = {}, {}
         for column, (side, title) in enumerate((("left", "Left stick"),
@@ -424,16 +431,16 @@ class TuningPage(QWidget):
             self.controls[side + ".values"] = values
             layout.addWidget(values)
             form = QFormLayout()
-            self.add_slider(form, f"{side}.inner", "Inner deadzone %", 0, 90, 0)
-            self.add_slider(form, f"{side}.outer", "Outer edge %", 10, 100, 100)
-            self.add_slider(form, f"{side}.expo", "Expo curve %", 0, 100, 0)
+            self.add_slider(form, f"{side}.inner", "Ignore small movements %", 0, 90, 0)
+            self.add_slider(form, f"{side}.outer", "Full speed at %", 10, 100, 100)
+            self.add_slider(form, f"{side}.expo", "Gentler near centre %", 0, 100, 0)
             for axis in "xy":
                 key = f"{side}.invert_{axis}"
                 box = QCheckBox(f"Invert {axis.upper()}")
                 box.toggled.connect(partial(self.settings.set, key))
                 self.controls[key] = box
                 form.addRow("", box)
-            layout.addLayout(form)
+            self.add_advanced(layout, form, curve, values)
             grid.addWidget(frame, 0, column)
             self.cards.append(frame)
 
@@ -446,12 +453,14 @@ class TuningPage(QWidget):
             line = QHBoxLayout()
             line.addWidget(bar)
             form = QFormLayout()
-            self.add_slider(form, f"{key}.inner", "Starts at %", 0, 90, 0)
-            self.add_slider(form, f"{key}.outer", "Full at %", 10, 100, 100)
-            line.addLayout(form, 1)
+            self.add_slider(form, f"{key}.inner", "Starts reacting at %", 0, 90, 0)
+            self.add_slider(form, f"{key}.outer", "Counts as fully pressed at %", 10, 100, 100)
+            self.add_advanced(line, form)
             layout.addLayout(line)
             grid.addWidget(frame, 1, column)
             self.cards.append(frame)
+        for w in self.advanced:
+            w.hide()
         outer.addLayout(grid)
         frame, layout = card("Stick drift")
         self.drift = label(wrap=True)
@@ -466,6 +475,13 @@ class TuningPage(QWidget):
         outer.addLayout(row(button("Reset sticks and triggers", self.reset)))
         outer.addStretch()
         settings.listeners.append(self.show_settings)
+
+    def add_advanced(self, layout, form, *also):
+        box = QWidget()
+        form.setContentsMargins(0, 0, 0, 0)
+        box.setLayout(form)
+        layout.addWidget(box, 1)
+        self.advanced += [box, *also]
 
     def arrange(self, columns):
         """Two columns when there is room, one in a narrow (tiled) window."""
@@ -532,10 +548,11 @@ class TuningPage(QWidget):
 
 
 class LogsPage(QWidget):
-    def __init__(self, notify):
+    def __init__(self, notify, details):
         super().__init__()
         self.notify = notify
         outer = QVBoxLayout(self)
+        outer.addWidget(details)
 
         frame, layout = card("Service")
         layout.addLayout(row(*(button(text, partial(self.control, text.lower()))
@@ -543,7 +560,7 @@ class LogsPage(QWidget):
         layout.addWidget(label("Asks for your password through polkit.", "muted"))
         outer.addWidget(frame)
 
-        frame, layout = card("Kernel command line")
+        frame, layout = card("Boot options")
         self.cmdline = label(wrap=True)
         self.warning = label(name="warning", wrap=True)
         layout.addWidget(self.cmdline)
@@ -595,8 +612,8 @@ class LogsPage(QWidget):
 
 
 class Window(QMainWindow):
-    PAGES = ["Dashboard", "Input", "Rumble", "Mapping", "Shortcuts", "Tuning",
-             "Automation", "Logs"]
+    PAGES = ["Home", "Test", "Buttons", "Sticks & triggers", "Shortcuts",
+             "Apps & alerts", "Help"]
 
     def __init__(self, socket_path=SOCKET):
         super().__init__()
@@ -613,7 +630,14 @@ class Window(QMainWindow):
         self.tuning = TuningPage(self.settings)
         self.shortcuts = ShortcutsPage(self.settings, self.notify)
         self.automation = AutomationPage(self.notify)
-        self.logs = LogsPage(self.notify)
+        self.logs = LogsPage(self.notify, self.dashboard)
+        self.home = HomePage(self.settings, {
+            "vibrate": lambda: self.rumble.play([(255, 255, 700)]),
+            "show_test": lambda: self.sidebar.setCurrentRow(1),
+            "start_service": lambda: self.logs.control("start")})
+        self.test = QTabWidget()
+        self.test.addTab(self.input, "Buttons and sticks")
+        self.test.addTab(self.rumble, "Vibration")
 
         central = QWidget()
         layout = QHBoxLayout(central)
@@ -643,8 +667,8 @@ class Window(QMainWindow):
         header.addWidget(self.state)
         body.addLayout(header)
         self.stack = QStackedWidget()
-        pages = [self.dashboard, self.input, self.rumble, self.mapping,
-                 self.shortcuts, self.tuning, self.automation, self.logs]
+        pages = [self.home, self.test, self.mapping, self.tuning,
+                 self.shortcuts, self.automation, self.logs]
         for i, (name, page) in enumerate(zip(self.PAGES, pages)):
             self.sidebar.addItem(name)
             scroll = QScrollArea(widgetResizable=True)
@@ -664,7 +688,7 @@ class Window(QMainWindow):
         self.client.status.connect(self.status)
         self.client.input.connect(self.live)
         self.client.error.connect(self.notify)
-        self.connected = False
+        self.connected = self.service = False
         self.settings.listeners.append(lambda _values: self.show_state())
 
         self.timer = QTimer(self, interval=2000)
@@ -690,9 +714,9 @@ class Window(QMainWindow):
     def show_page(self, index):
         self.stack.setCurrentIndex(index)
         self.title.setText(self.PAGES[index])
-        if self.PAGES[index] == "Logs":
+        if self.PAGES[index] == "Help":
             self.logs.refresh()
-        elif self.PAGES[index] == "Automation":
+        elif self.PAGES[index] == "Apps & alerts":
             self.automation.refresh()
 
     def tick(self):
@@ -700,7 +724,11 @@ class Window(QMainWindow):
 
     def link(self, up, reason):
         self.dashboard.link(up, reason)
+        self.service = up
         if not up:
+            # say something useful only when it is more than "not running"
+            hint = reason if "permission" in reason else ""
+            self.home.show_state(False, False, hint)
             self.state.setText(reason)
             self.input.update_state({})
         for page in (self.rumble, self.mapping, self.shortcuts, self.tuning):
@@ -714,10 +742,12 @@ class Window(QMainWindow):
             self.input.update_state({})
 
     def show_state(self):
+        if self.service:
+            self.home.show_state(True, self.connected)
         text = ("● Controller connected" if self.connected
                 else "○ Controller unplugged")
         if self.settings.values.get("desktop") == "1":
-            text += "  ·  DESKTOP MODE (games see an idle pad)"
+            text += "  ·  MOUSE MODE (games ignore the pad)"
         self.state.setText(text)
 
     def live(self, values):
@@ -726,6 +756,9 @@ class Window(QMainWindow):
         self.mapping.highlight(int(values["b"], 16))
 
     def notify(self, message):
+        message = {"bad action": "That key name isn't recognised.",
+                   "controller not connected": "Plug in the controller first.",
+                   }.get(message, message)
         self.statusBar().showMessage(message, 8000)
 
 

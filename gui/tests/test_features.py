@@ -66,7 +66,8 @@ class Features(unittest.TestCase):
         page = self.window.shortcuts
         page.modifier.setCurrentIndex(page.modifier.findData("select"))
         page.trigger.setCurrentIndex(page.trigger.findData("a"))
-        page.value.setText("super+1")
+        page.kind.setCurrentText("Type a key combination…")
+        page.value.setText("Super + 1")
         page.add()
         wait(lambda: "bind.select+a" in self.window.settings.values, what="binding")
         self.assertEqual(page.table.rowCount(), 1)
@@ -91,10 +92,52 @@ class Features(unittest.TestCase):
 
     def test_bad_key_name_is_reported(self):
         page = self.window.shortcuts
+        page.kind.setCurrentText("Type a key combination…")
         page.value.setText("nokey")
         page.add()
-        wait(lambda: "bad action" in self.window.statusBar().currentMessage(),
+        wait(lambda: "isn't recognised" in self.window.statusBar().currentMessage(),
              what="error")
+
+    def test_pick_list_needs_no_syntax(self):
+        page = self.window.shortcuts
+        page.trigger.setCurrentIndex(page.trigger.findData("rb"))
+        page.kind.setCurrentText("Volume up")
+        page.add()
+        wait(lambda: self.window.settings.values.get("bind.rb") == "keys:volumeup",
+             what="volume")
+        page.kind.setCurrentText("Rapid-fire this button")
+        page.add()
+        wait(lambda: self.window.settings.values.get("bind.rb") == "turbo:pad:rb",
+             what="rapid")
+        page.kind.setCurrentText("Open a program…")
+        page.value.setText("firefox --new-window")
+        page.add()
+        wait(lambda: self.window.settings.values.get("bind.rb") == "run:firefox",
+             what="program")
+        self.assertEqual(agent.load_config()["commands"]["firefox"], "firefox --new-window")
+        self.assertEqual(page.table.item(0, 1).text(), "Open: firefox --new-window")
+        agent.config_file().unlink()
+
+    def test_home_page(self):
+        home = self.window.home
+        wait(lambda: "ready" in home.headline.text(), what="ready")
+        home.feel.setCurrentText("Precise aiming")
+        home.feel.activated.emit(home.feel.currentIndex())
+        wait(lambda: self.window.settings.values.get("right.expo") == "50", what="feel")
+        home.buttons.setCurrentText("A and B swapped")
+        home.buttons.activated.emit(home.buttons.currentIndex())
+        wait(lambda: "map.a=b map.b=a" in read(self.sim.config), what="layout")
+        self.apply("set left.expo=7")
+        self.assertEqual(home.feel.currentText(), "Custom")
+        home.vibrate.click()
+        wait(lambda: "02 08 ff ff ff 00 00 00" in self.sim.reports(), what="vibrate")
+        with mock.patch.object(home, "confirm", lambda: True):
+            home.reset()
+        wait(lambda: home.buttons.currentText() == "Standard (Xbox)", what="reset")
+        self.assertEqual(home.feel.currentText(), "Normal")
+        self.sim.unplug()
+        wait(lambda: "Plug in" in home.headline.text(), what="unplugged")
+        self.sim.connect_pad()
 
     def test_turbo_and_macro(self):
         self.apply("set bind.a=turbo:pad:a turbo_rate=20 bind.rb=macro:keys:1/30,pad:b/30")
@@ -115,7 +158,7 @@ class Features(unittest.TestCase):
         self.press(BTN_SELECT)
         self.press(BTN_START)
         wait(lambda: self.window.settings.values.get("desktop") == "1", what="toggle")
-        self.assertIn("DESKTOP", self.window.state.text())
+        self.assertIn("MOUSE MODE", self.window.state.text())
         self.press(BTN_START, 0)
         self.press(BTN_SELECT, 0)
         self.sim.send((EV_ABS, ABS_X, 255))

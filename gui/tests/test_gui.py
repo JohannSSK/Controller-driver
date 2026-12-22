@@ -146,6 +146,7 @@ class EndToEnd(unittest.TestCase):
         self.sim.proc.wait(5)
         os.close(self.sim.pad)
         wait(lambda: not self.window.client.is_open(), what="daemon gone")
+        self.assertIn("not running", self.window.home.headline.text())
         self.assertFalse(self.window.mapping.isEnabled())
         self.window.settings.values = {}
         self.sim.start()

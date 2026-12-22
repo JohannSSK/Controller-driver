@@ -29,7 +29,12 @@ the daemon directly. No root for status or live input.
 
 ### Install or update (Arch, fish or bash)
 
-    cd ~/Controller-driver && git stash && git pull && make -C daemon && make -C daemon test && sudo make -C daemon install && sh gui/install.sh && ~/.local/bin/shanwan-control
+    cd ~/Controller-driver && git stash && git pull && make -C daemon && make -C daemon test && sudo make -C daemon install && sh gui/install.sh --hyprland
+
+Then open it in any of these ways: **Controller Settings** in the app menu, the
+`pad` command in a new terminal, or **Super+G** (added only if Hyprland reports
+it unused, in a marked block in `hyprland.conf`, together with the helper's
+autostart). Leave out `--hyprland` to keep your Hyprland config untouched.
 
 Dependencies: `pyside6` and `qt6-wayland` (or the virtualenv below), a C
 compiler, `make`, and `dbus-monitor` (from `dbus`) for notification buzzing. The
@@ -42,23 +47,21 @@ fall back to a virtualenv with PySide6's own bundled Qt
 The app uses only PySide6's public modules, so it has no version-specific
 dependency of its own. Once the system packages match again, they are used.
 
-Optional Hyprland keybind (`hyprland.conf` syntax, untested):
-
-    bind = SUPER, G, exec, ~/.local/bin/shanwan-control
-
 ### Features
 
 | Page | What it does |
 |---|---|
-| Dashboard, Input, Rumble, Logs | status, live input, motor test, journal and service control |
-| Mapping | swap buttons; save and load profiles |
-| Shortcuts | desktop mode (mouse and keyboard), key shortcuts, rapid-fire, macros, commands |
-| Tuning | dead zones, curves, inversion, stick drift calibration |
-| Automation | profile per application, commands, buzz on notifications, custom buzz patterns |
+| Home | status, vibration strength, stick feel, button layout, mouse mode, drift fix, reset |
+| Test | live buttons and sticks, motor test |
+| Buttons | remap buttons; save and load profiles |
+| Sticks & triggers | stick presets, optional fine-tuning sliders, drift calibration |
+| Shortcuts | pick-list shortcuts, rapid-fire, mouse mode, macros |
+| Apps & alerts | profile per application, programs, vibration alerts |
+| Help | device details, service control, logs |
 
 A shortcut is a button, optionally with a held button (up to two in the config
 text form). Nothing is bound out of the box, so games see the pad unchanged.
-"Add recommended shortcuts" binds Select+Start to desktop mode, Select+D-pad to
+"Add the recommended set" binds Select+Start to mouse mode, Select+D-pad to
 Super+Left/Right and volume, and Select+LB/RB to previous/next song.
 
 `shanwan-agent` is a helper that runs as you. The app starts it; for login add
@@ -122,15 +125,15 @@ launcher entry.
 
 | Page | Do this | Good | Bad means |
 |---|---|---|---|
-| Dashboard | Look, then unplug and replug | `active`, a PID, hidraw and event nodes; Unplugged then Plugged in | "no permission": rerun `sudo make -C daemon install` from your user |
-| Input | Press every button, move sticks and triggers | each one lights or moves, without lag | note which control is wrong |
-| Rumble | Each preset; Continuous then Stop; close the app while running | pad vibrates, Pulse gives 3 bursts, Stop and closing both end it | open Logs: there should be `hidraw write 02 08 .. .. ff 00 00 00 -> 8` |
-| Mapping | Swap A/B, press A; Save as, Reset, Load | Input shows B; Load restores the swap; still swapped after Restart | |
-| Tuning | Inner deadzone 30, move the left stick slightly; try Invert Y | blue dot stays centred while the ring moves | |
-| Logs | Refresh; Restart | log lines appear; password prompt; service comes back | no prompt: start a polkit agent, or use `sudo systemctl restart shanwan-ffd` |
-| Shortcuts | Add recommended shortcuts; Select+Start; move sticks, press A | pointer moves, scrolls and clicks; Select+Start returns | Logs should say `created keyboard and mouse device` |
+| Home, Help | Look, then unplug and replug | "Your controller is ready"; Help shows `active` and the device nodes; Unplugged then Plugged in | "no permission": rerun `sudo make -C daemon install` from your user |
+| Test | Press every button, move sticks and triggers | each one lights or moves, without lag | note which control is wrong |
+| Test | Each preset; Continuous then Stop; close the app while running | pad vibrates, Pulse gives 3 bursts, Stop and closing both end it | open Logs: there should be `hidraw write 02 08 .. .. ff 00 00 00 -> 8` |
+| Buttons | Swap A/B, press A; Save as, Reset, Load | Input shows B; Load restores the swap; still swapped after Restart | |
+| Sticks & triggers | Choose "Ignore small wobbles", move the left stick slightly; then show fine-tuning and try Invert Y | blue dot stays centred while the ring moves | |
+| Help | Refresh; Restart | log lines appear; password prompt; service comes back | no prompt: start a polkit agent, or use `sudo systemctl restart shanwan-ffd` |
+| Shortcuts | Add the recommended set; Select+Start; move sticks, press A | pointer moves, scrolls and clicks; Select+Start returns | Logs should say `created keyboard and mouse device` |
 | Shortcuts | Bind A to rapid-fire A; add a macro | Input shows A flickering while held | |
-| Automation | Add a command and bind it; add a per-app rule; Play a buzz | command runs, profile follows the window, pad buzzes | check "Helper running" |
+| Apps & alerts | Add a command and bind it; add a per-app rule; Play an alert | command runs, profile follows the window, pad buzzes | check "Helper running" |
 | Games | `fftest` on the virtual event node while the app is open | effects 4 and 5 still rumble | |
 
 Reset the mapping and tuning when you are done testing.

@@ -33,7 +33,8 @@ def card(title):
     layout = QVBoxLayout(frame)
     layout.setContentsMargins(16, 14, 16, 16)
     layout.setSpacing(10)
-    layout.addWidget(label(title, "heading"))
+    if title:
+        layout.addWidget(label(title, "heading"))
     return frame, layout
 
 
