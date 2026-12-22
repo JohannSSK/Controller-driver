@@ -1,0 +1,13 @@
+[Unit]
+Description=Rumble bridge for ShanWan 2563:0526 gamepad
+
+[Service]
+ExecStartPre=-/usr/bin/modprobe uinput
+ExecStart=/usr/local/bin/shanwan-ffd -v
+# Also stops the motors if the daemon crashed while they were running.
+ExecStopPost=-/usr/local/bin/shanwan-ffd --stop
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

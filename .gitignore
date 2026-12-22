@@ -7,3 +7,5 @@
 Module.symvers
 modules.order
 __pycache__/
+/daemon/shanwan-ffd
+/daemon/tests
