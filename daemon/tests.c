@@ -71,6 +71,7 @@ static void expect(struct motors *m, long long now, const char *hex)
 
 static void test_effects(void)
 {
+	settings_defaults(&settings);
 	char name[] = "/tmp/ffd-XXXXXX";
 	struct motors m = { .fd = mkstemp(name) };
 
@@ -175,6 +176,86 @@ static void test_translate(void)
 	assert(!translate(&ev));
 }
 
+static void test_settings(void)
+{
+	struct settings s;
+	struct pad_state in = { .buttons = 0x3,
+				.axis = { 32767, 32767, -1234, 5, 77, 200, 1, -1 } };
+	struct pad_state out;
+	char line[2048], again[2048];
+	int x, y;
+
+	/* defaults change nothing at all */
+	settings_defaults(&s);
+	out = settings_process(&s, &in);
+	assert(!memcmp(&out, &in, sizeof(in)));
+
+	/* swap a/b, drop x, merge y into a */
+	assert(!settings_apply(&s, "map.a=b map.b=a map.x=none map.y=a"));
+	in.buttons = 1u << 0 | 1u << 2;
+	assert(settings_process(&s, &in).buttons == 1u << 1);
+	in.buttons = 1u << 3;
+	assert(settings_process(&s, &in).buttons == 1u << 0);
+
+	/* bad input is rejected as a whole */
+	assert(settings_apply(&s, "rumble=50 left.inner=91"));
+	assert(settings_apply(&s, "rumble=50 nonsense=1"));
+	assert(settings_apply(&s, "left.inner=60 left.outer=62"));
+	assert(settings_apply(&s, "map.a=zz"));
+	assert(settings_apply(&s, "rumble=5x"));
+	assert(s.rumble == 100 && s.left.inner == 0 && s.left.outer == 100);
+
+	assert(!settings_apply(&s, "left.inner=20 left.outer=80 lt.inner=20 lt.outer=60"));
+	x = 6000, y = 0;			/* inside the dead zone */
+	stick_process(&s.left, &x, &y);
+	assert(x == 0 && y == 0);
+	x = 32767, y = 0;
+	stick_process(&s.left, &x, &y);
+	assert(x == 32767 && y == 0);
+	x = -32768, y = 32767;			/* corner stays a corner */
+	stick_process(&s.left, &x, &y);
+	assert(x == -32768 && y == 32767);
+	assert(trigger_process(&s.lt, 51) == 0);
+	assert(trigger_process(&s.lt, 153) == 255);
+	assert(trigger_process(&s.lt, 102) > 120 && trigger_process(&s.lt, 102) < 135);
+
+	assert(!settings_apply(&s, "right.invert_y=1"));
+	x = 5, y = -32768;
+	stick_process(&s.right, &x, &y);
+	assert(x == 5 && y == 32767);
+
+	/* text form round-trips */
+	settings_format(&s, line, sizeof(line));
+	settings_defaults(&s);
+	assert(!settings_apply(&s, line));
+	settings_format(&s, again, sizeof(again));
+	assert(!strcmp(line, again));
+}
+
+static void test_strength(void)
+{
+	settings_defaults(&settings);
+	memset(effects, 0, sizeof(effects));
+	gain = 0xffff;
+	settings.rumble = 50;
+	upload(0, 0x8000, 0, 0, 0);
+	request(EV_FF, 0, 1, 1000);
+	uint8_t weak, strong;
+
+	effects_mix(1000, &weak, &strong);
+	assert(strong == 0x40 && weak == 0);
+	/* the tester's slot ignores strength and adds to the game */
+	effects[TEST_EFFECT] = (struct effect){ .used = true, .playing = true,
+						.weak = 255 * 257 };
+	effects_mix(1000, &weak, &strong);
+	assert(strong == 0x40 && weak == 255);
+	/* games cannot write the tester's slot */
+	upload(TEST_EFFECT, 1, 1, 0, 0);
+	assert(fake_retval == -EINVAL);
+	memset(effects, 0, sizeof(effects));
+	settings_defaults(&settings);
+}
+
 static void sh(const char *fmt, const char *root)
 {
 	char cmd[1024];
@@ -211,6 +292,8 @@ int main(void)
 {
 	test_effects();
 	test_translate();
+	test_settings();
+	test_strength();
 	test_discovery();
 	puts("all tests passed");
 	return 0;

@@ -3,20 +3,23 @@ BIN := shanwan-ffd
 UNIT := shanwan-ffd.service
 BINDIR := /usr/local/bin
 UNITDIR := /etc/systemd/system
+# The one unprivileged user allowed to use the control socket.
+CONTROL_UID ?= $(or $(SUDO_UID),0)
 
 all: $(BIN)
 
-$(BIN): shanwan-ffd.c
-	$(CC) $(CFLAGS) -o $@ $<
+$(BIN): shanwan-ffd.c control.h settings.h
+	$(CC) $(CFLAGS) -o $@ $< -lm
 
-test: tests.c shanwan-ffd.c
-	$(CC) $(CFLAGS) -Wno-unused-function -o tests tests.c
+test: tests.c shanwan-ffd.c control.h settings.h
+	$(CC) $(CFLAGS) -Wno-unused-function -o tests tests.c -lm
 	./tests
 
 # Run "make" first, as your own user; then "sudo make install".
 install:
 	install -Dm755 $(BIN) $(BINDIR)/$(BIN)
-	install -Dm644 $(UNIT) $(UNITDIR)/$(UNIT)
+	sed 's/@UID@/$(CONTROL_UID)/' $(UNIT) > $(UNITDIR)/$(UNIT)
+	chmod 644 $(UNITDIR)/$(UNIT)
 	systemctl daemon-reload
 	systemctl enable $(UNIT)
 	systemctl restart $(UNIT)

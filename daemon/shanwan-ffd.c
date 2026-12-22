@@ -9,6 +9,9 @@
  *     02 08 <weak> <strong> ff 00 00 00        (weak = strong = 0 stops)
  *
  * Effect timing is kept here and a stop report is always sent explicitly.
+ *
+ * Settings (remapping, tuning) are applied here, and a control socket lets the
+ * GUI read live input, change settings and test the motors.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -29,8 +32,14 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "control.h"
+#include "settings.h"
+
 #define HID_ID		"00002563:00000526"
 #define MAX_EFFECTS	16
+#define TEST_EFFECT	MAX_EFFECTS	/* extra slot for the GUI's tester */
+#define TEST_LIMIT_MS	60000
+#define STREAM_MS	16		/* live input updates, about 60 Hz */
 #define REFRESH_MS	1000	/* resend while active, in case the pad times out */
 #define NBITS(n)	(((n) + 8 * sizeof(long) - 1) / (8 * sizeof(long)))
 #define TESTBIT(b, a)	(((a)[(b) / (8 * sizeof(long))] >> ((b) % (8 * sizeof(long)))) & 1)
@@ -53,8 +62,21 @@ struct motors {
 	long long written;
 };
 
-static struct effect effects[MAX_EFFECTS];
+static struct effect effects[MAX_EFFECTS + 1];
 static unsigned int gain = 0xffff;
+static struct settings settings;
+static const char *config_path = "/var/lib/shanwan-ffd/config";
+static const char *uinput_path = "/dev/uinput";
+
+static struct pad_state physical, sent;	/* before and after the settings */
+static struct client *test_owner;
+static int active_ui = -1;
+static long long started, streamed;
+static bool stream_due;
+static struct {
+	bool connected;
+	char event[64], hidraw[64], virtual[64], usb[32];
+} info;
 
 /*
  * The pad reports the Android layout: right stick on Z/RZ, analog triggers on
@@ -162,6 +184,7 @@ struct pad {
 	char hidraw[64];
 	char event[64];
 	char js[64];
+	char usb[32];
 };
 
 static long long now_ms(void)
@@ -207,7 +230,7 @@ static void effects_expire(long long now)
 {
 	int i;
 
-	for (i = 0; i < MAX_EFFECTS; i++) {
+	for (i = 0; i <= TEST_EFFECT; i++) {
 		struct effect *e = &effects[i];
 
 		while (e->playing && e->stop && now >= e->stop) {
@@ -219,11 +242,16 @@ static void effects_expire(long long now)
 	}
 }
 
-static uint8_t scale(uint32_t sum)
+static uint8_t scale(uint32_t game, uint32_t test)
 {
+	uint32_t sum;
+
+	if (game > 0xffff)
+		game = 0xffff;
+	/* the game's gain and the user's strength setting spare the tester */
+	sum = (uint64_t)game * gain / 0xffff * settings.rumble / 100 + test;
 	if (sum > 0xffff)
 		sum = 0xffff;
-	sum = (uint32_t)((uint64_t)sum * gain / 0xffff);
 	if (sum && sum < 0x100)
 		return 1;
 	return sum >> 8;
@@ -231,6 +259,8 @@ static uint8_t scale(uint32_t sum)
 
 static void effects_mix(long long now, uint8_t *weak, uint8_t *strong)
 {
+	const struct effect *t = &effects[TEST_EFFECT];
+	bool test = t->playing && now >= t->start;
 	uint32_t w = 0, s = 0;
 	int i;
 
@@ -240,8 +270,8 @@ static void effects_mix(long long now, uint8_t *weak, uint8_t *strong)
 			s += effects[i].strong;
 		}
 	}
-	*weak = scale(w);
-	*strong = scale(s);
+	*weak = scale(w, test ? t->weak : 0);
+	*strong = scale(s, test ? t->strong : 0);
 }
 
 /* Milliseconds until something changes, or -1 to sleep until an event. */
@@ -250,7 +280,7 @@ static int next_timeout(const struct motors *m, long long now)
 	long long next = LLONG_MAX;
 	int i;
 
-	for (i = 0; i < MAX_EFFECTS; i++) {
+	for (i = 0; i <= TEST_EFFECT; i++) {
 		const struct effect *e = &effects[i];
 
 		if (!e->playing)
@@ -388,6 +418,12 @@ static bool find_pad(struct pad *p)
 		slash = strrchr(real, '/');
 		*slash = '\0';		/* HID device -> USB interface */
 		found = has_out_endpoint(real);
+		/* e.g. ".../1-3:1.0" -> port "1-3" */
+		slash = strrchr(real, '/');
+		if (slash) {
+			snprintf(p->usb, sizeof(p->usb), "%s", slash + 1);
+			p->usb[strcspn(p->usb, ":")] = '\0';
+		}
 	}
 	globfree(&g);
 	return found;
@@ -403,15 +439,81 @@ static void emit(int fd, int type, int code, int value)
 		fprintf(stderr, "uinput write failed: %s\n", strerror(errno));
 }
 
+/* ----------------------------------------------------- input and control */
+
+static void send_input(struct client *c)
+{
+	const int *r = physical.axis, *o = sent.axis;
+
+	ctl_send(c, "input b=%x lx=%d ly=%d rx=%d ry=%d lt=%d rt=%d hx=%d hy=%d "
+		 "ob=%x olx=%d oly=%d orx=%d ory=%d olt=%d ort=%d",
+		 physical.buttons, r[LX], r[LY], r[RX], r[RY], r[LT], r[RT],
+		 r[HX], r[HY], sent.buttons, o[LX], o[LY], o[RX], o[RY],
+		 o[LT], o[RT]);
+}
+
+static void stream_input(long long now)
+{
+	int i;
+
+	if (!stream_due || now - streamed < STREAM_MS)
+		return;
+	stream_due = false;
+	streamed = now;
+	for (i = 0; i < MAX_CLIENTS; i++)
+		if (clients[i].fd >= 0 && clients[i].subscribed)
+			send_input(&clients[i]);
+}
+
+/* Run the settings over the pad state and emit whatever changed. */
+static void publish(int ui)
+{
+	struct pad_state out = settings_process(&settings, &physical);
+	bool changed = false;
+	int i;
+
+	for (i = 0; i < NBUTTONS; i++) {
+		if ((out.buttons ^ sent.buttons) >> i & 1) {
+			emit(ui, EV_KEY, key_map[i].to, out.buttons >> i & 1);
+			changed = true;
+		}
+	}
+	for (i = 0; i < NAXES; i++) {
+		if (out.axis[i] != sent.axis[i]) {
+			emit(ui, EV_ABS, axis_map[i].to, out.axis[i]);
+			changed = true;
+		}
+	}
+	if (changed)
+		emit(ui, EV_SYN, SYN_REPORT, 0);
+	sent = out;
+	stream_due = true;
+}
+
+/* Take in one physical event; a completed report is published. */
 static void forward(int ui, int type, int code, int value)
 {
 	struct input_event ev = { .type = type, .code = code, .value = value };
+	int i;
 
-	if (translate(&ev))
-		emit(ui, ev.type, ev.code, ev.value);
+	if (!translate(&ev))
+		return;
+	if (ev.type == EV_SYN) {
+		publish(ui);
+	} else if (ev.type == EV_KEY) {
+		for (i = 0; i < NBUTTONS; i++)
+			if (key_map[i].to == ev.code)
+				physical.buttons = ev.value ?
+					physical.buttons | 1u << i :
+					physical.buttons & ~(1u << i);
+	} else {
+		for (i = 0; i < NAXES; i++)
+			if (axis_map[i].to == ev.code)
+				physical.axis[i] = ev.value;
+	}
 }
 
-/* Send the current key and axis state (at start and after SYN_DROPPED). */
+/* Read the current key and axis state (at start and after SYN_DROPPED). */
 static void resync(int phys, int ui)
 {
 	unsigned long keys[NBITS(KEY_CNT)] = { 0 };
@@ -422,12 +524,138 @@ static void resync(int phys, int ui)
 			forward(ui, EV_KEY, key_map[i].from,
 				TESTBIT(key_map[i].from, keys));
 	for (i = 0; i < ARRAY_LEN(axis_map); i++) {
-		struct input_absinfo info;
+		struct input_absinfo abs;
 
-		if (ioctl(phys, EVIOCGABS(axis_map[i].from), &info) == 0)
-			forward(ui, EV_ABS, axis_map[i].from, info.value);
+		if (ioctl(phys, EVIOCGABS(axis_map[i].from), &abs) == 0)
+			forward(ui, EV_ABS, axis_map[i].from, abs.value);
 	}
-	emit(ui, EV_SYN, SYN_REPORT, 0);
+	publish(ui);
+}
+
+static void send_status(struct client *c)
+{
+	ctl_send(c, "status version=1 connected=%d event=%s hidraw=%s virtual=%s "
+		 "usb=%s pid=%d uptime=%lld", info.connected,
+		 info.connected ? info.event : "-",
+		 info.connected ? info.hidraw : "-",
+		 info.connected && info.virtual[0] ? info.virtual : "-",
+		 info.connected && info.usb[0] ? info.usb : "-",
+		 (int)getpid(), (now_ms() - started) / 1000);
+}
+
+static void broadcast_status(void)
+{
+	int i;
+
+	for (i = 0; i < MAX_CLIENTS; i++)
+		if (clients[i].fd >= 0 && clients[i].subscribed)
+			send_status(&clients[i]);
+}
+
+static void send_config(struct client *c)
+{
+	char line[2048];
+
+	settings_format(&settings, line, sizeof(line));
+	ctl_send(c, "config %s", line);
+}
+
+static void settings_changed(struct client *c)
+{
+	int i;
+
+	if (active_ui >= 0)
+		publish(active_ui);
+	if (settings_save(&settings, config_path))
+		ctl_send(c, "error applied, but could not be saved");
+	fprintf(stderr, "settings changed\n");
+	for (i = 0; i < MAX_CLIENTS; i++)
+		if (clients[i].fd >= 0)
+			send_config(&clients[i]);
+}
+
+static void control_command(struct client *c, char *line)
+{
+	char *args = strchr(line, ' ');
+	unsigned int weak, strong, ms;
+	const char *error;
+	char extra;
+
+	if (args)
+		*args++ = '\0';
+	else
+		args = line + strlen(line);
+
+	if (!strcmp(line, "status")) {
+		send_status(c);
+	} else if (!strcmp(line, "get")) {
+		send_config(c);
+	} else if (!strcmp(line, "set")) {
+		error = settings_apply(&settings, args);
+		if (error)
+			ctl_send(c, "error %s", error);
+		else
+			settings_changed(c);
+	} else if (!strcmp(line, "reset")) {
+		settings_defaults(&settings);
+		settings_changed(c);
+	} else if (!strcmp(line, "subscribe")) {
+		c->subscribed = !strcmp(args, "1");
+		if (c->subscribed) {
+			send_status(c);
+			send_input(c);
+		}
+	} else if (!strcmp(line, "rumble")) {
+		struct effect *t = &effects[TEST_EFFECT];
+		struct ff_effect ff = { .type = FF_RUMBLE };
+
+		if (sscanf(args, "%u %u %u %c", &weak, &strong, &ms, &extra) != 3 ||
+		    weak > 255 || strong > 255 || ms > TEST_LIMIT_MS) {
+			ctl_send(c, "error usage: rumble <weak> <strong> <ms>");
+		} else if (!info.connected) {
+			ctl_send(c, "error controller not connected");
+		} else {
+			ff.u.rumble.weak_magnitude = weak * 257;
+			ff.u.rumble.strong_magnitude = strong * 257;
+			/* "continuous" still ends, in case nobody stops it */
+			ff.replay.length = ms ? ms : TEST_LIMIT_MS;
+			t->playing = false;
+			effect_upload(t, &ff);
+			effect_play(t, 1, now_ms());
+			test_owner = c;
+			ctl_send(c, "ok rumble");
+		}
+	} else if (!strcmp(line, "stop")) {
+		int i;
+
+		for (i = 0; i <= TEST_EFFECT; i++)
+			effects[i].playing = false;
+		ctl_send(c, "ok stop");
+	} else {
+		ctl_send(c, "error unknown command");
+	}
+}
+
+static void control_closed(struct client *c)
+{
+	if (test_owner == c) {
+		effects[TEST_EFFECT].playing = false;
+		test_owner = NULL;
+	}
+}
+
+/* Sleep while the pad is absent, still answering the control socket. */
+static void idle(int ms)
+{
+	long long end = now_ms() + ms;
+
+	while (!quit && now_ms() < end) {
+		struct pollfd fds[CTL_FDS];
+
+		ctl_pollfds(fds);
+		if (poll(fds, CTL_FDS, end - now_ms() > 0 ? end - now_ms() : 0) > 0)
+			ctl_service(fds);
+	}
 }
 
 /* Declare the xpad-style buttons and axes on the virtual device. */
@@ -466,8 +694,10 @@ static void log_virtual_node(int ui)
 	if (ioctl(ui, UI_GET_SYSNAME(sizeof(sys)), sys) < 0)
 		return;
 	snprintf(path, sizeof(path), "/sys/devices/virtual/input/%s", sys);
-	if (first_match(node, sizeof(node), path, "event*", "/dev/input"))
+	if (first_match(node, sizeof(node), path, "event*", "/dev/input")) {
+		snprintf(info.virtual, sizeof(info.virtual), "%s", node);
 		fprintf(stderr, "virtual gamepad with rumble: %s\n", node);
+	}
 }
 
 static int uinput_create(int phys)
@@ -479,10 +709,10 @@ static int uinput_create(int phys)
 		.name = "Microsoft X-Box 360 pad",
 		.ff_effects_max = MAX_EFFECTS,
 	};
-	int ui = open("/dev/uinput", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+	int ui = open(uinput_path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
 
 	if (ui < 0) {
-		perror("/dev/uinput");
+		perror(uinput_path);
 		return -1;
 	}
 	if (declare_controls(phys, ui) ||
@@ -573,19 +803,35 @@ static void bridge(const struct pad *p)
 	memset(effects, 0, sizeof(effects));
 	gain = 0xffff;
 	motors_write(&m, 0, 0, verbose);	/* clear anything left running */
+	memset(&physical, 0, sizeof(physical));
+	memset(&sent, 0, sizeof(sent));
 	resync(phys, ui);
 	fprintf(stderr, "bridging %s + %s\n", p->event, p->hidraw);
+	active_ui = ui;
+	info.connected = true;
+	snprintf(info.event, sizeof(info.event), "%s", p->event);
+	snprintf(info.hidraw, sizeof(info.hidraw), "%s", p->hidraw);
+	snprintf(info.usb, sizeof(info.usb), "%s", p->usb);
+	broadcast_status();
 
 	while (!quit) {
-		struct pollfd fds[2] = {
+		struct pollfd fds[2 + CTL_FDS] = {
 			{ .fd = phys, .events = POLLIN },
 			{ .fd = ui, .events = POLLIN },
 		};
 		struct input_event ev;
 		ssize_t n;
+		int timeout = next_timeout(&m, now_ms());
 
-		if (poll(fds, 2, next_timeout(&m, now_ms())) < 0 && errno != EINTR)
-			break;
+		if (stream_due && (timeout < 0 || timeout > STREAM_MS))
+			timeout = STREAM_MS;
+		ctl_pollfds(fds + 2);
+		if (poll(fds, 2 + CTL_FDS, timeout) < 0) {
+			if (errno != EINTR)
+				break;
+			continue;	/* re-check quit */
+		}
+		ctl_service(fds + 2);
 
 		while ((n = read(phys, &ev, sizeof(ev))) == sizeof(ev)) {
 			if (ev.type == EV_SYN && ev.code == SYN_DROPPED) {
@@ -599,16 +845,22 @@ static void bridge(const struct pad *p)
 				forward(ui, ev.type, ev.code, ev.value);
 			}
 		}
-		if (n < 0 && errno != EAGAIN && errno != EINTR)
+		if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR))
 			break;		/* unplugged */
 
 		while (read(ui, &ev, sizeof(ev)) == sizeof(ev))
 			handle_ff(ui, &ev, now_ms());
 
 		motors_update(&m, now_ms());
+		stream_input(now_ms());
 	}
 	motors_write(&m, 0, 0, verbose);
 	fprintf(stderr, "pad released\n");
+	active_ui = -1;
+	info.connected = false;
+	info.virtual[0] = '\0';
+	effects[TEST_EFFECT].playing = false;
+	broadcast_status();
 out:
 	if (hid_event)
 		fchmod(phys, st_event.st_mode & 07777);
@@ -661,6 +913,8 @@ static int one_shot(bool probe)
 int main(int argc, char **argv)
 {
 	struct sigaction sa = { .sa_handler = on_signal };
+	const char *socket_path = "/run/shanwan-ffd/control.sock";
+	long control_uid = -1;
 	struct pad p;
 	int i;
 
@@ -670,26 +924,37 @@ int main(int argc, char **argv)
 	for (i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "-v")) {
 			verbose = true;
+		} else if (!strncmp(argv[i], "--control-uid=", 14)) {
+			control_uid = strtol(argv[i] + 14, NULL, 10);
+		} else if (!strncmp(argv[i], "--socket=", 9)) {
+			socket_path = argv[i] + 9;
+		} else if (!strncmp(argv[i], "--config=", 9)) {
+			config_path = argv[i] + 9;
 		} else if (!strcmp(argv[i], "--stop")) {
 			return one_shot(false);
 		} else if (!strcmp(argv[i], "--probe-duration")) {
 			return one_shot(true);
 		} else {
-			fprintf(stderr, "usage: %s [-v | --stop | --probe-duration]\n",
+			fprintf(stderr, "usage: %s [-v] [--control-uid=UID] [--socket=PATH] "
+				"[--config=PATH] | --stop | --probe-duration\n",
 				argv[0]);
 			return 2;
 		}
 	}
 
+	started = now_ms();
+	settings_defaults(&settings);
+	if (settings_load(&settings, config_path) == 0)
+		fprintf(stderr, "loaded settings from %s\n", config_path);
+	ctl_listen(socket_path, control_uid);
 	fprintf(stderr, "waiting for 2563:0526\n");
 	while (!quit) {
 		if (find_pad(&p)) {
-			sleep(1);	/* let udev finish setting permissions */
+			idle(1000);	/* let udev finish setting permissions */
 			if (!quit && find_pad(&p))
 				bridge(&p);
 		}
-		if (!quit)
-			sleep(1);
+		idle(1000);
 	}
 	return 0;
 }
