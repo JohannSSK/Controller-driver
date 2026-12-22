@@ -5,40 +5,14 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 
 rumble_test() {
+	local log="$HOME/shanwan-rumble.txt"
+	echo "== HID quirk bits in your kernel headers"
+	grep -nE 'define HID_QUIRK_(IGNORE|NOGET|NO_INIT_REPORTS)[[:space:]]' \
+		"/usr/lib/modules/$(uname -r)/build/include/linux/hid.h"
 	lsusb -d 2563:
-	sudo python3 - <<'EOF'
-import glob, os, time
-targets = []
-for h in sorted(glob.glob('/sys/class/hidraw/hidraw*')):
-    ue = open(h + '/device/uevent').read().upper()
-    if '00002563:00000526' not in ue and '00002563:00000575' not in ue:
-        continue
-    intf = os.path.dirname(os.path.realpath(h + '/device'))
-    if any(int(os.path.basename(e)[3:], 16) in range(1, 0x80) for e in glob.glob(intf + '/ep_*')):
-        targets.append('/dev/' + os.path.basename(h))
-if not targets:
-    raise SystemExit('No ShanWan hidraw node with an OUT endpoint found. Is the pad plugged in?')
-
-tests = [
-    ('A (proto 0)', '02 08 ff ff ff 00 00 00', '02 08 00 00 ff 00 00 00'),
-    ('B (proto 1)', '00 00 08 00 ff ff 00 00 00', '00 00 08 00 00 00 00 00 00'),
-    ('C (proto 2)', '02 ff ff ff 00', '02 00 00 00 00'),
-]
-for dev in targets:
-    print('Device', dev)
-    fd = os.open(dev, os.O_WRONLY)
-    for name, on, off in tests:
-        input(f'  Hold the pad, press Enter for test {name} ')
-        try:
-            n = os.write(fd, bytes.fromhex(on))
-            print(f'  {name}: wrote {n} bytes - vibrating now?')
-            time.sleep(1.5)
-            os.write(fd, bytes.fromhex(off))
-        except OSError as e:
-            print(f'  {name}: write failed: {e}')
-    os.close(fd)
-EOF
-	echo "Report which test letter (A/B/C) vibrated, or 'none', plus the lines above."
+	sudo modprobe usbmon || exit 1
+	sudo python3 "$ROOT/tools/rumble_test.py" "$log"
+	echo "Saved to $log"
 }
 
 driver() {
@@ -82,17 +56,28 @@ EOF
 
 fix_boot() {
 	echo "Current cmdline: $(cat /proc/cmdline)"
-	local cfg=/etc/default/grub
-	if ! grep -qE 'usb(core|hid)\.quirks=[^ "]*2563' "$cfg" 2>/dev/null; then
+	local cfg=/etc/default/grub out=/boot/grub/grub.cfg
+	local pat='usb(core|hid)\.quirks=[^ "]*2563'
+	if ! sudo test -f "$out"; then
+		echo "$out not found, so this may not be a GRUB system. Nothing changed."
+		return 1
+	fi
+	if grep -qE "$pat" "$cfg" 2>/dev/null; then
+		sudo cp -n "$cfg" "$cfg.shanwan.bak"
+		sudo sed -i -E 's/ ?usbcore\.quirks=2563:0575:[a-z]+//g; s/ ?usbhid\.quirks=0x2563:0x0575:0x[0-9a-fA-F]+//g' "$cfg"
+	elif [ ! -e "$cfg.shanwan.bak" ]; then
 		echo "The quirks are not in $cfg. Locations found:"
 		sudo grep -rIlE 'usb(core|hid)\.quirks' /etc /boot 2>/dev/null
 		echo "Nothing changed. Send me this output."
 		return 1
 	fi
-	sudo cp "$cfg" "$cfg.shanwan.bak"
-	sudo sed -i -E 's/ ?usbcore\.quirks=2563:0575:[a-z]+//g; s/ ?usbhid\.quirks=0x2563:0x0575:0x[0-9a-fA-F]+//g' "$cfg"
 	grep CMDLINE "$cfg"
-	sudo grub-mkconfig -o /boot/grub/grub.cfg || return 1
+	sudo grub-mkconfig -o "$out" || return 1
+	if sudo grep -qE "$pat" "$out"; then
+		echo "WARNING: $out still contains the quirks. Send me this output."
+		return 1
+	fi
+	echo "OK: $out no longer contains the quirks."
 
 	# Move aside a hand-installed stub module that pacman does not own.
 	local ko
@@ -116,6 +101,8 @@ capture() {
 	sudo rmmod hid_shanwan_rumble 2>/dev/null
 	sudo rmmod hid_shanwan 2>/dev/null
 	echo "" | sudo tee /sys/module/usbcore/parameters/quirks >/dev/null
+	echo 'file drivers/usb/core/quirks.c +p' |
+		sudo tee /sys/kernel/debug/dynamic_debug/control >/dev/null
 	raw=$(mktemp)
 	read -r -p "UNPLUG the controller, wait 5 s, press Enter... "
 	local since
