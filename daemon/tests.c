@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-/* Offline tests: effect timing, report bytes, FF requests, node discovery. */
+/* Offline tests: effects, report bytes, FF requests, translation, discovery. */
 #define _GNU_SOURCE
 #include <assert.h>
 #include <fcntl.h>
@@ -131,6 +131,50 @@ static void test_effects(void)
 	unlink(name);
 }
 
+static void check(int type, int code, int value, int to_code, int to_value)
+{
+	struct input_event ev = { .type = type, .code = code, .value = value };
+
+	assert(translate(&ev));
+	if (ev.code != to_code || ev.value != to_value) {
+		fprintf(stderr, "%d/%d=%d -> %d=%d, expected %d=%d\n", type,
+			code, value, ev.code, ev.value, to_code, to_value);
+		exit(1);
+	}
+}
+
+static void test_translate(void)
+{
+	static const int sources[] = { ABS_X, ABS_Y, ABS_Z, ABS_RZ,
+				       ABS_BRAKE, ABS_GAS };
+	struct input_event ev = { .type = EV_KEY, .code = BTN_TL2, .value = 1 };
+	int previous = -1;
+
+	for (size_t i = 0; i < sizeof(sources) / sizeof(sources[0]); i++)
+		source_abs[sources[i]].maximum = 255;
+
+	/* sticks: full range and a true centre */
+	check(EV_ABS, ABS_X, 0, ABS_X, -32768);
+	check(EV_ABS, ABS_X, 127, ABS_X, 0);
+	check(EV_ABS, ABS_X, 128, ABS_X, 0);
+	check(EV_ABS, ABS_Y, 255, ABS_Y, 32767);
+	check(EV_ABS, ABS_Z, 255, ABS_RX, 32767);
+	check(EV_ABS, ABS_RZ, 0, ABS_RY, -32768);
+	/* triggers: every one of the 256 steps survives */
+	for (int v = 0; v <= 255; v++) {
+		struct input_event t = { .type = EV_ABS, .code = ABS_BRAKE,
+					 .value = v };
+
+		assert(translate(&t) && t.code == ABS_Z && t.value > previous);
+		previous = t.value;
+	}
+	check(EV_ABS, ABS_GAS, 77, ABS_RZ, 77);
+	check(EV_ABS, ABS_HAT0Y, -1, ABS_HAT0Y, -1);
+	check(EV_KEY, BTN_X, 1, BTN_X, 1);
+	/* the digital copies of the triggers are not forwarded */
+	assert(!translate(&ev));
+}
+
 static void sh(const char *fmt, const char *root)
 {
 	char cmd[1024];
@@ -166,6 +210,7 @@ static void test_discovery(void)
 int main(void)
 {
 	test_effects();
+	test_translate();
 	test_discovery();
 	puts("all tests passed");
 	return 0;

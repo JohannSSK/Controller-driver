@@ -11,16 +11,18 @@ the stop report.
 ## Rumble bridge (`daemon/`)
 
 `shanwan-ffd` grabs the pad's event node and re-emits it through a uinput device
-with `FF_RUMBLE`, same name and IDs. While it runs, the physical event and js
-nodes are root-only so games only see the virtual one.
+with `FF_RUMBLE`, translated to the `xpad` Xbox 360 layout and IDs. While it
+runs, the physical event and js nodes are root-only so games only see the
+virtual one.
 
     make -C daemon && make -C daemon test
     sudo make -C daemon install        # sudo make -C daemon uninstall to remove
+    sudo python3 tools/map_buttons.py  # writes ~/shanwan-map-report.txt
 
-Status: the effect timing, report bytes and node discovery pass offline tests.
-The uinput, grab and systemd parts have not been run on hardware yet.
+Status: rumble through the bridge works on hardware (`fftest`). The button and
+axis translation passes offline tests but is not yet verified on hardware.
 
 ## Other contents
 
-`driver/` (experimental kernel module) and `tools/` (diagnostics) are from the
-earlier investigation and are not needed for the bridge.
+`driver/` (experimental kernel module) and the other files in `tools/` are from
+the earlier investigation and are not needed for the bridge.

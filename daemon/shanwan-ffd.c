@@ -2,8 +2,9 @@
 /*
  * shanwan-ffd: force feedback bridge for the ShanWan 2563:0526 gamepad.
  *
- * Grabs the physical event node, mirrors it to a uinput device that also
- * offers FF_RUMBLE, and turns rumble effects into hidraw output reports:
+ * Grabs the physical event node and re-emits it through a uinput device laid
+ * out like an xpad Xbox 360 controller, with FF_RUMBLE. Rumble effects become
+ * hidraw output reports:
  *
  *     02 08 <weak> <strong> ff 00 00 00        (weak = strong = 0 stops)
  *
@@ -54,6 +55,108 @@ struct motors {
 
 static struct effect effects[MAX_EFFECTS];
 static unsigned int gain = 0xffff;
+
+/*
+ * The pad reports the Android layout: right stick on Z/RZ, analog triggers on
+ * BRAKE/GAS. Games expect the xpad layout, so translate. Triggers keep their
+ * full range; the digital TL2/TR2 copies of them are dropped.
+ */
+enum kind { STICK, TRIGGER, HAT };
+
+static const struct {
+	int from, to;
+	enum kind kind;
+} axis_map[] = {
+	{ ABS_X,     ABS_X,     STICK },
+	{ ABS_Y,     ABS_Y,     STICK },
+	{ ABS_Z,     ABS_RX,    STICK },
+	{ ABS_RZ,    ABS_RY,    STICK },
+	{ ABS_BRAKE, ABS_Z,     TRIGGER },	/* left trigger */
+	{ ABS_GAS,   ABS_RZ,    TRIGGER },	/* right trigger */
+	{ ABS_HAT0X, ABS_HAT0X, HAT },
+	{ ABS_HAT0Y, ABS_HAT0Y, HAT },
+};
+
+static const struct {
+	int from, to;
+} key_map[] = {
+	{ BTN_A, BTN_A },	{ BTN_B, BTN_B },
+	{ BTN_X, BTN_X },	{ BTN_Y, BTN_Y },
+	{ BTN_TL, BTN_TL },	{ BTN_TR, BTN_TR },
+	{ BTN_SELECT, BTN_SELECT }, { BTN_START, BTN_START },
+	{ BTN_MODE, BTN_MODE },
+	{ BTN_THUMBL, BTN_THUMBL }, { BTN_THUMBR, BTN_THUMBR },
+};
+
+#define ARRAY_LEN(a)	(sizeof(a) / sizeof((a)[0]))
+
+static struct input_absinfo source_abs[ABS_CNT];	/* physical ranges */
+
+static struct input_absinfo target_absinfo(enum kind kind)
+{
+	struct input_absinfo a = { 0 };
+
+	if (kind == STICK) {
+		a.minimum = -32768;
+		a.maximum = 32767;
+		a.fuzz = 16;
+		a.flat = 128;
+	} else if (kind == TRIGGER) {
+		a.maximum = 255;
+	} else {
+		a.minimum = -1;
+		a.maximum = 1;
+	}
+	return a;
+}
+
+static int scale_axis(int value, const struct input_absinfo *from,
+		      enum kind kind)
+{
+	struct input_absinfo to = target_absinfo(kind);
+	long long span = (long long)from->maximum - from->minimum;
+	int mid = from->minimum + span / 2;
+
+	if (kind == HAT || span <= 0)
+		return value;
+	if (value < from->minimum)
+		value = from->minimum;
+	if (value > from->maximum)
+		value = from->maximum;
+	/* an even number of steps has two middle values; both are centred */
+	if (kind == STICK && (value == mid || value == mid + (int)(span & 1)))
+		return 0;
+	return to.minimum +
+	       (value - from->minimum) * ((long long)to.maximum - to.minimum) / span;
+}
+
+/* Rewrite a physical event for the virtual pad; false means drop it. */
+static bool translate(struct input_event *ev)
+{
+	size_t i;
+
+	if (ev->type == EV_SYN)
+		return ev->code == SYN_REPORT;
+	if (ev->type == EV_KEY) {
+		for (i = 0; i < ARRAY_LEN(key_map); i++) {
+			if (key_map[i].from == ev->code) {
+				ev->code = key_map[i].to;
+				return true;
+			}
+		}
+	} else if (ev->type == EV_ABS) {
+		for (i = 0; i < ARRAY_LEN(axis_map); i++) {
+			if (axis_map[i].from == ev->code) {
+				ev->value = scale_axis(ev->value,
+						       &source_abs[ev->code],
+						       axis_map[i].kind);
+				ev->code = axis_map[i].to;
+				return true;
+			}
+		}
+	}
+	return false;
+}
 
 struct pad {
 	char hidraw[64];
@@ -300,49 +403,58 @@ static void emit(int fd, int type, int code, int value)
 		fprintf(stderr, "uinput write failed: %s\n", strerror(errno));
 }
 
-/* Copy the current key and axis state (at start and after SYN_DROPPED). */
+static void forward(int ui, int type, int code, int value)
+{
+	struct input_event ev = { .type = type, .code = code, .value = value };
+
+	if (translate(&ev))
+		emit(ui, ev.type, ev.code, ev.value);
+}
+
+/* Send the current key and axis state (at start and after SYN_DROPPED). */
 static void resync(int phys, int ui)
 {
-	unsigned long keys[NBITS(KEY_CNT)] = { 0 }, have[NBITS(KEY_CNT)] = { 0 };
-	unsigned long abs[NBITS(ABS_CNT)] = { 0 };
-	int i;
+	unsigned long keys[NBITS(KEY_CNT)] = { 0 };
+	size_t i;
 
-	ioctl(phys, EVIOCGBIT(EV_KEY, sizeof(have)), have);
-	ioctl(phys, EVIOCGKEY(sizeof(keys)), keys);
-	ioctl(phys, EVIOCGBIT(EV_ABS, sizeof(abs)), abs);
-	for (i = 0; i < KEY_CNT; i++)
-		if (TESTBIT(i, have))
-			emit(ui, EV_KEY, i, TESTBIT(i, keys));
-	for (i = 0; i < ABS_CNT; i++) {
+	if (ioctl(phys, EVIOCGKEY(sizeof(keys)), keys) >= 0)
+		for (i = 0; i < ARRAY_LEN(key_map); i++)
+			forward(ui, EV_KEY, key_map[i].from,
+				TESTBIT(key_map[i].from, keys));
+	for (i = 0; i < ARRAY_LEN(axis_map); i++) {
 		struct input_absinfo info;
 
-		if (TESTBIT(i, abs) && ioctl(phys, EVIOCGABS(i), &info) == 0)
-			emit(ui, EV_ABS, i, info.value);
+		if (ioctl(phys, EVIOCGABS(axis_map[i].from), &info) == 0)
+			forward(ui, EV_ABS, axis_map[i].from, info.value);
 	}
 	emit(ui, EV_SYN, SYN_REPORT, 0);
 }
 
-static int copy_bits(int phys, int ui, int type, int count,
-		     unsigned long request)
+/* Declare the xpad-style buttons and axes on the virtual device. */
+static int declare_controls(int phys, int ui)
 {
-	unsigned long bits[NBITS(KEY_CNT)] = { 0 };
-	int i;
+	size_t i;
 
-	if (ioctl(phys, EVIOCGBIT(type, sizeof(bits)), bits) < 0)
-		return 0;
-	for (i = 0; i < count; i++) {
-		if (!TESTBIT(i, bits))
-			continue;
-		if (ioctl(ui, UI_SET_EVBIT, type) < 0 ||
-		    ioctl(ui, request, i) < 0)
+	if (ioctl(ui, UI_SET_EVBIT, EV_KEY) < 0 ||
+	    ioctl(ui, UI_SET_EVBIT, EV_ABS) < 0)
+		return -1;
+	for (i = 0; i < ARRAY_LEN(key_map); i++)
+		if (ioctl(ui, UI_SET_KEYBIT, key_map[i].to) < 0)
 			return -1;
-		if (type == EV_ABS) {
-			struct uinput_abs_setup a = { .code = i };
+	for (i = 0; i < ARRAY_LEN(axis_map); i++) {
+		struct uinput_abs_setup a = {
+			.code = axis_map[i].to,
+			.absinfo = target_absinfo(axis_map[i].kind),
+		};
+		int from = axis_map[i].from;
 
-			if (ioctl(phys, EVIOCGABS(i), &a.absinfo) < 0 ||
-			    ioctl(ui, UI_ABS_SETUP, &a) < 0)
-				return -1;
-		}
+		memset(&source_abs[from], 0, sizeof(source_abs[from]));
+		if (ioctl(phys, EVIOCGABS(from), &source_abs[from]) < 0 ||
+		    source_abs[from].maximum <= source_abs[from].minimum)
+			fprintf(stderr, "warning: pad has no axis 0x%02x\n", from);
+		if (ioctl(ui, UI_SET_ABSBIT, axis_map[i].to) < 0 ||
+		    ioctl(ui, UI_ABS_SETUP, &a) < 0)
+			return -1;
 	}
 	return 0;
 }
@@ -360,18 +472,20 @@ static void log_virtual_node(int ui)
 
 static int uinput_create(int phys)
 {
-	struct uinput_setup setup = { .ff_effects_max = MAX_EFFECTS };
+	/* xpad's identity, so games pick their Xbox 360 layout */
+	struct uinput_setup setup = {
+		.id = { .bustype = BUS_USB, .vendor = 0x045e,
+			.product = 0x028e, .version = 0x0114 },
+		.name = "Microsoft X-Box 360 pad",
+		.ff_effects_max = MAX_EFFECTS,
+	};
 	int ui = open("/dev/uinput", O_RDWR | O_NONBLOCK | O_CLOEXEC);
 
 	if (ui < 0) {
 		perror("/dev/uinput");
 		return -1;
 	}
-	if (ioctl(phys, EVIOCGID, &setup.id) < 0 ||
-	    ioctl(phys, EVIOCGNAME(sizeof(setup.name) - 1), setup.name) < 0 ||
-	    copy_bits(phys, ui, EV_KEY, KEY_CNT, UI_SET_KEYBIT) ||
-	    copy_bits(phys, ui, EV_ABS, ABS_CNT, UI_SET_ABSBIT) ||
-	    copy_bits(phys, ui, EV_MSC, MSC_CNT, UI_SET_MSCBIT) ||
+	if (declare_controls(phys, ui) ||
 	    ioctl(ui, UI_SET_EVBIT, EV_FF) < 0 ||
 	    ioctl(ui, UI_SET_FFBIT, FF_RUMBLE) < 0 ||
 	    ioctl(ui, UI_SET_FFBIT, FF_GAIN) < 0 ||
@@ -481,9 +595,8 @@ static void bridge(const struct pad *p)
 					dropped = false;
 					resync(phys, ui);
 				}
-			} else if (ev.type == EV_SYN || ev.type == EV_KEY ||
-				   ev.type == EV_ABS || ev.type == EV_MSC) {
-				emit(ui, ev.type, ev.code, ev.value);
+			} else {
+				forward(ui, ev.type, ev.code, ev.value);
 			}
 		}
 		if (n < 0 && errno != EAGAIN && errno != EINTR)
