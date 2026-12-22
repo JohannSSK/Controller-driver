@@ -152,6 +152,7 @@ class Recorder:
         self.held = set()
         self.axes = {}           # virtual axis -> values in order
         self.reports = []
+        self.raw_touched = False  # a raw button or hat byte differed
         self.other = []          # events from other physical nodes
 
     def poll(self, timeout):
@@ -168,6 +169,10 @@ class Recorder:
                     if report:
                         self.neutral = report
                         self.reports.append(report)
+                        # checked once per report: rescanning them all lags
+                        base = self.raw_base
+                        if base and report[5:8] != base[5:8]:
+                            self.raw_touched = True
                 else:
                     self.events(fd, os.read(fd, EVENT.size * 64))
             except BlockingIOError:
@@ -221,10 +226,7 @@ class Recorder:
         if any(abs(self.deflection(c)) > 0.5 for c in self.axes):
             return True
         # a raw button or hat change with nothing on the virtual pad
-        base = self.raw_base
-        return bool(base) and any(
-            len(r) == len(base) and any(r[i] != base[i] for i in (5, 6, 7) if i < len(r))
-            for r in self.reports)
+        return self.raw_touched
 
     def released(self):
         return (not self.held
