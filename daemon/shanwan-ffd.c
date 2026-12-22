@@ -33,6 +33,7 @@
 #include <unistd.h>
 
 #include "control.h"
+#include "actions.h"
 #include "settings.h"
 
 #define HID_ID		"00002563:00000526"
@@ -65,6 +66,11 @@ struct motors {
 static struct effect effects[MAX_EFFECTS + 1];
 static unsigned int gain = 0xffff;
 static struct settings settings;
+static struct engine engine;
+static long long engine_next = LLONG_MAX, mouse_next = LLONG_MAX, mouse_last;
+static double mouse_rest[4];		/* x, y, wheel, hwheel fractions */
+static int keys_ui = -1;		/* keyboard and mouse, made on demand */
+static uint8_t keys_down[KEYMAP_BYTES];
 static const char *config_path = "/var/lib/shanwan-ffd/config";
 static const char *uinput_path = "/dev/uinput";
 
@@ -461,16 +467,231 @@ static void stream_input(long long now)
 	stream_due = false;
 	streamed = now;
 	for (i = 0; i < MAX_CLIENTS; i++)
-		if (clients[i].fd >= 0 && clients[i].subscribed)
+		if (clients[i].fd >= 0 && clients[i].wants_input)
 			send_input(&clients[i]);
 }
 
-/* Run the settings over the pad state and emit whatever changed. */
+/* ------------------------------------------------------- keys and mouse */
+
+#define MOUSE_TICK_MS	8
+#define MOUSE_DEADZONE	0.12
+
+static bool needs_keys(void)
+{
+	int i;
+
+	if (settings.desktop)
+		return true;
+	for (i = 0; i < settings.nbinds; i++) {
+		const struct binding *b = &settings.binds[i];
+		int k;
+
+		if (b->desk)
+			continue;
+		if (b->type == ACT_DESKTOP)
+			return true;
+		for (k = 0; k < b->nsteps; k++)
+			if (b->steps[k].keys[0])
+				return true;
+	}
+	return false;
+}
+
+static void keys_create(void)
+{
+	struct uinput_setup setup = {
+		.id = { .bustype = BUS_VIRTUAL, .vendor = 0x2563,
+			.product = 0x0001, .version = 1 },
+		.name = "ShanWan pad keys and mouse",
+	};
+	static const int rel[] = { REL_X, REL_Y, REL_WHEEL, REL_HWHEEL };
+	int ui = open(uinput_path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+	size_t i;
+	int bad;
+
+	if (ui < 0) {
+		perror(uinput_path);
+		return;
+	}
+	bad = ioctl(ui, UI_SET_EVBIT, EV_KEY) < 0 ||
+	      ioctl(ui, UI_SET_EVBIT, EV_REL) < 0;
+	for (i = 0; i < NKEYNAMES; i++)
+		bad |= ioctl(ui, UI_SET_KEYBIT, key_names[i].code) < 0;
+	for (i = 0; i < ARRAY_LEN(rel); i++)
+		bad |= ioctl(ui, UI_SET_RELBIT, rel[i]) < 0;
+	bad |= ioctl(ui, UI_DEV_SETUP, &setup) < 0 ||
+	       ioctl(ui, UI_DEV_CREATE) < 0;
+	if (bad) {
+		perror("keyboard and mouse device");
+		close(ui);
+		return;
+	}
+	keys_ui = ui;
+	fprintf(stderr, "created keyboard and mouse device\n");
+}
+
+static void keys_publish(const uint8_t *want)
+{
+	bool changed = false;
+	int code;
+
+	if (keys_ui < 0)
+		return;
+	for (code = 0; code < KEY_CNT; code++) {
+		int now = want[code / 8] >> (code % 8) & 1;
+
+		if (now == (keys_down[code / 8] >> (code % 8) & 1))
+			continue;
+		emit(keys_ui, EV_KEY, code, now);
+		changed = true;
+	}
+	memcpy(keys_down, want, sizeof(keys_down));
+	if (changed)
+		emit(keys_ui, EV_SYN, SYN_REPORT, 0);
+}
+
+static void keys_destroy(void)
+{
+	static const uint8_t none[KEYMAP_BYTES];
+
+	if (keys_ui < 0)
+		return;
+	keys_publish(none);
+	ioctl(keys_ui, UI_DEV_DESTROY);
+	close(keys_ui);
+	keys_ui = -1;
+}
+
+/* Stick tilt to speed: dead in the middle, gentle near it. */
+static double tilt(int v)
+{
+	double f = v / 32767.0, m = fabs(f);
+
+	m = clamp01((m - MOUSE_DEADZONE) / (1 - MOUSE_DEADZONE));
+	return copysign(m * m, f);
+}
+
+/* In desktop mode the left stick moves the pointer, the right one scrolls. */
+static void mouse_run(const struct pad_state *p, long long now)
+{
+	static const int rel[4] = { REL_X, REL_Y, REL_WHEEL, REL_HWHEEL };
+	double speed[4], dt;
+	bool moving = false, changed = false;
+	int i;
+
+	speed[0] = tilt(p->axis[LX]) * settings.mouse_speed;
+	speed[1] = tilt(p->axis[LY]) * settings.mouse_speed;
+	speed[2] = -tilt(p->axis[RY]) * settings.scroll_speed;
+	speed[3] = tilt(p->axis[RX]) * settings.scroll_speed;
+	for (i = 0; i < 4; i++)
+		moving |= speed[i] != 0;
+
+	if (!settings.desktop || keys_ui < 0 || !moving) {
+		mouse_next = LLONG_MAX;
+		memset(mouse_rest, 0, sizeof(mouse_rest));
+		return;
+	}
+	if (mouse_next == LLONG_MAX) {
+		mouse_last = now - MOUSE_TICK_MS;
+		mouse_next = now;
+	}
+	if (now < mouse_next)
+		return;
+	dt = (now - mouse_last > 50 ? 50 : now - mouse_last) / 1000.0;
+	mouse_last = now;
+	mouse_next = now + MOUSE_TICK_MS;
+	for (i = 0; i < 4; i++) {
+		int whole;
+
+		mouse_rest[i] += speed[i] * dt;
+		whole = (int)mouse_rest[i];
+		if (!whole)
+			continue;
+		mouse_rest[i] -= whole;
+		emit(keys_ui, EV_REL, rel[i], whole);
+		changed = true;
+	}
+	if (changed)
+		emit(keys_ui, EV_SYN, SYN_REPORT, 0);
+}
+
+/* ---------------------------------------------------------------- output */
+
+/* The inputs bindings can see, as one mask. */
+static uint32_t held_inputs(const struct pad_state *p)
+{
+	uint32_t m = p->buttons;
+
+	m |= (uint32_t)(p->axis[HY] < 0) << IN_UP;
+	m |= (uint32_t)(p->axis[HY] > 0) << IN_DOWN;
+	m |= (uint32_t)(p->axis[HX] < 0) << IN_LEFT;
+	m |= (uint32_t)(p->axis[HX] > 0) << IN_RIGHT;
+	m |= (uint32_t)(p->axis[LT] > 127) << IN_LT;
+	m |= (uint32_t)(p->axis[RT] > 127) << IN_RT;
+	return m;
+}
+
+/* Hide consumed inputs and add the taps owed to modifiers. */
+static struct pad_state filter_inputs(const struct actions *a)
+{
+	struct pad_state p = physical;
+	int i;
+
+	p.buttons &= ~a->suppress;
+	p.buttons |= a->tap & ((1u << NBUTTONS) - 1);
+	for (i = IN_UP; i < NINPUTS; i++) {
+		static const int axis[] = { HY, HY, HX, HX, LT, RT };
+		static const int full[] = { -1, 1, -1, 1, 255, 255 };
+		int *v = &p.axis[axis[i - IN_UP]];
+
+		if ((a->suppress >> i & 1) &&
+		    (i >= IN_LT || *v == full[i - IN_UP]))
+			*v = 0;
+		if (a->tap >> i & 1)
+			*v = full[i - IN_UP];
+	}
+	return p;
+}
+
+static void broadcast_config(void);
+
+/* Run bindings and settings over the pad state and emit whatever changed. */
 static void publish(int ui)
 {
-	struct pad_state out = settings_process(&settings, &physical);
+	long long now = now_ms();
+	struct pad_state in, out;
+	struct actions a;
 	bool changed = false;
-	int i;
+	int i, k;
+
+	engine_step(&engine, &settings, held_inputs(&physical), now, &a);
+	if (a.toggle_desktop) {
+		settings.desktop = !settings.desktop;
+		engine_reset(&engine, held_inputs(&physical));
+		engine_step(&engine, &settings, held_inputs(&physical), now, &a);
+		fprintf(stderr, "desktop mode %s\n",
+			settings.desktop ? "on" : "off");
+		broadcast_config();
+	}
+	for (k = 0; k < a.nrun; k++)
+		for (i = 0; i < MAX_CLIENTS; i++)
+			if (clients[i].fd >= 0 && clients[i].subscribed)
+				ctl_send(&clients[i], "event run=%s", a.run[k]);
+	engine_next = a.next;
+
+	if (needs_keys() && keys_ui < 0)
+		keys_create();
+	keys_publish(a.keys);
+
+	in = filter_inputs(&a);
+	out = settings_process(&settings, &in);
+	out.buttons |= a.pad;
+	if (settings.desktop) {
+		mouse_run(&out, now);
+		memset(&out, 0, sizeof(out));	/* games see an idle pad */
+	} else {
+		mouse_run(&out, now);
+	}
 
 	for (i = 0; i < NBUTTONS; i++) {
 		if ((out.buttons ^ sent.buttons) >> i & 1) {
@@ -554,24 +775,51 @@ static void broadcast_status(void)
 
 static void send_config(struct client *c)
 {
-	char line[2048];
+	static char line[LINE_MAX_LEN];
 
 	settings_format(&settings, line, sizeof(line));
 	ctl_send(c, "config %s", line);
 }
 
-static void settings_changed(struct client *c)
+static void broadcast_config(void)
 {
 	int i;
 
+	for (i = 0; i < MAX_CLIENTS; i++)
+		if (clients[i].fd >= 0)
+			send_config(&clients[i]);
+}
+
+/* Call with the settings as they were before the change. */
+static void settings_changed(struct client *c, const struct settings *old)
+{
+	/* never leave a key stuck down when its binding goes away */
+	if (old->desktop != settings.desktop || old->nbinds != settings.nbinds ||
+	    memcmp(old->binds, settings.binds, sizeof(old->binds)))
+		engine_reset(&engine, held_inputs(&physical));
 	if (active_ui >= 0)
 		publish(active_ui);
 	if (settings_save(&settings, config_path))
 		ctl_send(c, "error applied, but could not be saved");
 	fprintf(stderr, "settings changed\n");
-	for (i = 0; i < MAX_CLIENTS; i++)
-		if (clients[i].fd >= 0)
-			send_config(&clients[i]);
+	broadcast_config();
+}
+
+/* Take where the sticks rest now as their centre. */
+static const char *calibrate(void)
+{
+	int i;
+
+	if (!info.connected)
+		return "controller not connected";
+	for (i = LX; i <= RY; i++)
+		if (abs(physical.axis[i]) > 9000)
+			return "let go of both sticks first";
+	settings.left.cx = physical.axis[LX];
+	settings.left.cy = physical.axis[LY];
+	settings.right.cx = physical.axis[RX];
+	settings.right.cy = physical.axis[RY];
+	return NULL;
 }
 
 static void control_command(struct client *c, char *line)
@@ -590,21 +838,53 @@ static void control_command(struct client *c, char *line)
 		send_status(c);
 	} else if (!strcmp(line, "get")) {
 		send_config(c);
-	} else if (!strcmp(line, "set")) {
-		error = settings_apply(&settings, args);
+	} else if (!strcmp(line, "set") || !strcmp(line, "load")) {
+		static struct settings old, next;
+
+		/* "load" replaces everything, "set" changes what it names */
+		old = settings;
+		next = settings;
+		if (*line == 'l') {
+			settings_defaults(&next);
+			if (strstr(args, "desk.")) {
+				next.nbinds = 0;
+				memset(next.binds, 0, sizeof(next.binds));
+			}
+			/* drift correction belongs to this pad, not a profile */
+			next.left.cx = old.left.cx;
+			next.left.cy = old.left.cy;
+			next.right.cx = old.right.cx;
+			next.right.cy = old.right.cy;
+		}
+		error = settings_apply(&next, args);
+		if (error) {
+			ctl_send(c, "error %s", error);
+		} else {
+			settings = next;
+			settings_changed(c, &old);
+		}
+	} else if (!strcmp(line, "reset")) {
+		static struct settings old;
+
+		old = settings;
+		settings_defaults(&settings);
+		settings_changed(c, &old);
+	} else if (!strcmp(line, "calibrate")) {
+		static struct settings old;
+
+		old = settings;
+		error = calibrate();
 		if (error)
 			ctl_send(c, "error %s", error);
 		else
-			settings_changed(c);
-	} else if (!strcmp(line, "reset")) {
-		settings_defaults(&settings);
-		settings_changed(c);
+			settings_changed(c, &old);
 	} else if (!strcmp(line, "subscribe")) {
-		c->subscribed = !strcmp(args, "1");
-		if (c->subscribed) {
+		c->wants_input = !strcmp(args, "1");
+		c->subscribed = c->wants_input || !strcmp(args, "events");
+		if (c->subscribed)
 			send_status(c);
+		if (c->wants_input)
 			send_input(c);
-		}
 	} else if (!strcmp(line, "rumble")) {
 		struct effect *t = &effects[TEST_EFFECT];
 		struct ff_effect ff = { .type = FF_RUMBLE };
@@ -805,6 +1085,8 @@ static void bridge(const struct pad *p)
 	motors_write(&m, 0, 0, verbose);	/* clear anything left running */
 	memset(&physical, 0, sizeof(physical));
 	memset(&sent, 0, sizeof(sent));
+	engine_reset(&engine, 0);
+	engine_next = mouse_next = LLONG_MAX;
 	resync(phys, ui);
 	fprintf(stderr, "bridging %s + %s\n", p->event, p->hidraw);
 	active_ui = ui;
@@ -825,6 +1107,16 @@ static void bridge(const struct pad *p)
 
 		if (stream_due && (timeout < 0 || timeout > STREAM_MS))
 			timeout = STREAM_MS;
+		/* turbo, macros, taps and pointer movement run on a clock */
+		long long wake = engine_next < mouse_next ? engine_next :
+							     mouse_next;
+		if (wake != LLONG_MAX) {
+			long long wait = wake - now_ms();
+
+			wait = wait < 0 ? 0 : wait > 1000 ? 1000 : wait;
+			if (timeout < 0 || timeout > wait)
+				timeout = wait;
+		}
 		ctl_pollfds(fds + 2);
 		if (poll(fds, 2 + CTL_FDS, timeout) < 0) {
 			if (errno != EINTR)
@@ -851,10 +1143,14 @@ static void bridge(const struct pad *p)
 		while (read(ui, &ev, sizeof(ev)) == sizeof(ev))
 			handle_ff(ui, &ev, now_ms());
 
+		if (now_ms() >= engine_next || now_ms() >= mouse_next)
+			publish(ui);
 		motors_update(&m, now_ms());
 		stream_input(now_ms());
 	}
 	motors_write(&m, 0, 0, verbose);
+	keys_destroy();
+	engine_next = mouse_next = LLONG_MAX;
 	fprintf(stderr, "pad released\n");
 	active_ui = -1;
 	info.connected = false;

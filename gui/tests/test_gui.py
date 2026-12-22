@@ -56,6 +56,7 @@ def pause(seconds):
 class EndToEnd(unittest.TestCase):
     def setUp(self):
         self.sim = Sim()
+        self.addCleanup(self.sim.stop)      # even when the rest of setUp fails
         self.window = gui.Window(self.sim.socket)
         self.window.show()
         self.sim.connect_pad()

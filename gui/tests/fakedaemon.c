@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <sys/ioctl.h>
 
 static int fake_ioctl(int fd, unsigned long request, ...)
@@ -43,10 +44,33 @@ static int fake_ioctl(int fd, unsigned long request, ...)
 	return 0;
 }
 
+static ssize_t fake_write(int fd, const void *buf, size_t len);
+
 #define ioctl fake_ioctl
+#define write fake_write
 #define main daemon_main
 #include "../../daemon/shanwan-ffd.c"
 #undef main
+#undef write
+
+/* Log what would reach games ("pad") and the keyboard and mouse ("keys"). */
+static ssize_t fake_write(int fd, const void *buf, size_t len)
+{
+	const struct input_event *ev = buf;
+	char path[4200];
+	FILE *f;
+
+	if (len != sizeof(*ev))
+		return write(fd, buf, len);
+	snprintf(path, sizeof(path), "%s/events.log", root_prefix);
+	f = fopen(path, "a");
+	if (f) {
+		fprintf(f, "%s %d %d %d\n", fd == keys_ui ? "keys" : "pad",
+			ev->type, ev->code, ev->value);
+		fclose(f);
+	}
+	return len;
+}
 
 int main(int argc, char **argv)
 {

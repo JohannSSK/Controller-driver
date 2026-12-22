@@ -182,7 +182,7 @@ static void test_settings(void)
 	struct pad_state in = { .buttons = 0x3,
 				.axis = { 32767, 32767, -1234, 5, 77, 200, 1, -1 } };
 	struct pad_state out;
-	char line[2048], again[2048];
+	char line[LINE_MAX_LEN], again[LINE_MAX_LEN];
 	int x, y;
 
 	/* defaults change nothing at all */
@@ -256,6 +256,129 @@ static void test_strength(void)
 	settings_defaults(&settings);
 }
 
+#define BIT(i)	(1u << (i))
+#define HAS(a, code)	((a).keys[(code) / 8] >> ((code) % 8) & 1)
+
+static void test_bindings(void)
+{
+	static struct settings s, t;
+	static char text[LINE_MAX_LEN], again[LINE_MAX_LEN];
+	struct engine e;
+	struct actions a;
+	const uint32_t A = BIT(0), SEL = BIT(6), UP = BIT(IN_UP);
+	char path[] = "/tmp/ffd-cfg-XXXXXX";
+
+	settings_defaults(&s);
+	/* out of the box nothing is intercepted and no keyboard is made */
+	engine_reset(&e, 0);
+	engine_step(&e, &s, A | SEL | UP, 0, &a);
+	assert(!a.suppress && !a.pad && !a.tap);
+	settings = s;
+	assert(!needs_keys());
+
+	assert(settings_apply(&s, "bind.a=keys:nokey"));
+	assert(settings_apply(&s, "bind.a=pad:nobutton"));
+	assert(settings_apply(&s, "bind.zz=desktop"));
+	assert(settings_apply(&s, "bind.a+a=desktop"));
+	assert(settings_apply(&s, "bind.a=run:Bad;rm"));
+	assert(settings_apply(&s, "bind.a=macro:wait/99999"));
+	assert(settings_apply(&s, "bind.a=macro:keys:a"));
+	assert(settings_apply(&s, "bind.a=rm"));
+
+	/* a chord: the modifier is held back, then sent as a tap if unused */
+	assert(!settings_apply(&s, "bind.select+a=keys:super+1"));
+	settings = s;
+	assert(needs_keys());
+	engine_reset(&e, 0);
+	engine_step(&e, &s, SEL, 0, &a);
+	assert(a.suppress == SEL && !a.tap);
+	engine_step(&e, &s, 0, 100, &a);
+	assert(a.tap == SEL && a.next == 100 + TAP_MS);
+	engine_step(&e, &s, 0, 100 + TAP_MS, &a);
+	assert(!a.tap);
+	/* used as a chord: both hidden, keys held, no tap afterwards */
+	engine_step(&e, &s, SEL, 200, &a);
+	engine_step(&e, &s, SEL | A, 210, &a);
+	assert(a.suppress == (SEL | A) && HAS(a, KEY_LEFTMETA) && HAS(a, KEY_1));
+	engine_step(&e, &s, A, 220, &a);		/* modifier let go first */
+	assert(a.suppress == A && !HAS(a, KEY_1) && !a.tap);
+	engine_step(&e, &s, 0, 230, &a);
+	assert(!a.tap && !a.suppress);
+	/* the trigger alone is an ordinary button */
+	engine_step(&e, &s, A, 240, &a);
+	assert(!a.suppress && !HAS(a, KEY_1));
+
+	/* turbo: on, off, on at turbo_rate */
+	assert(!settings_apply(&s, "bind.select+a=none bind.a=turbo:pad:a turbo_rate=10"));
+	engine_reset(&e, 0);
+	engine_step(&e, &s, A, 1000, &a);
+	assert(a.suppress == A && a.pad == A && a.next == 1050);
+	engine_step(&e, &s, A, 1050, &a);
+	assert(!a.pad);
+	engine_step(&e, &s, A, 1100, &a);
+	assert(a.pad == A);
+	engine_step(&e, &s, 0, 1110, &a);
+	assert(!a.pad && a.next == LLONG_MAX);
+
+	/* a macro plays to the end after a single tap */
+	assert(!settings_apply(&s, "bind.a=macro:pad:b/30,wait/20,keys:ctrl+c/40"));
+	engine_reset(&e, 0);
+	engine_step(&e, &s, A, 2000, &a);
+	assert(a.pad == BIT(1) && a.next == 2030);
+	engine_step(&e, &s, 0, 2030, &a);
+	assert(!a.pad && !HAS(a, KEY_C) && a.next == 2050);
+	engine_step(&e, &s, 0, 2050, &a);
+	assert(HAS(a, KEY_C) && HAS(a, KEY_LEFTCTRL) && a.next == 2090);
+	engine_step(&e, &s, 0, 2090, &a);
+	assert(!HAS(a, KEY_C) && a.next == LLONG_MAX);
+
+	/* d-pad chords, commands, and the longest chord winning */
+	assert(!settings_apply(&s, "bind.a=keys:x bind.select+a=run:term bind.up=keys:f1"));
+	engine_reset(&e, 0);
+	engine_step(&e, &s, SEL, 0, &a);
+	engine_step(&e, &s, SEL | A, 1, &a);
+	assert(a.nrun == 1 && !strcmp(a.run[0], "term") && !HAS(a, KEY_X));
+	engine_step(&e, &s, UP, 2, &a);
+	assert(a.suppress == UP && HAS(a, KEY_F1));
+
+	/* desktop mode uses its own layer, and the toggle works in both */
+	assert(!settings_apply(&s, "bind.select+start=desktop"));
+	engine_reset(&e, 0);
+	s.desktop = 1;
+	engine_step(&e, &s, A, 0, &a);
+	assert(HAS(a, BTN_LEFT) && !HAS(a, KEY_X) && !a.toggle_desktop);
+	engine_step(&e, &s, SEL, 1, &a);
+	engine_step(&e, &s, SEL | BIT(7), 2, &a);
+	assert(a.toggle_desktop);
+
+	/* everything survives the text form; desktop mode is not saved */
+	assert(mkstemp(path) >= 0);
+	assert(!settings_apply(&s, "desk.a=none left.cx=1000"));
+	assert(!settings_save(&s, path));
+	settings_defaults(&t);
+	assert(!settings_load(&t, path));
+	assert(!t.desktop && t.nbinds == s.nbinds && t.left.cx == 1000);
+	s.desktop = 0;
+	settings_format(&s, text, sizeof(text));
+	settings_format(&t, again, sizeof(again));
+	assert(!strcmp(text, again));
+	unlink(path);
+
+	/* drift: the resting point reads as centre, full tilt stays full */
+	struct stick_cfg c = { .outer = 100, .cx = 3000, .cy = -3000 };
+	int x = 3000, y = -3000;
+
+	stick_process(&c, &x, &y);
+	assert(x == 0 && y == 0);
+	x = 32767, y = -32768;
+	stick_process(&c, &x, &y);
+	assert(x == 32767 && y == -32768);
+	x = -32768, y = 32767;
+	stick_process(&c, &x, &y);
+	assert(x == -32768 && y == 32767);
+	settings_defaults(&settings);
+}
+
 static void sh(const char *fmt, const char *root)
 {
 	char cmd[1024];
@@ -294,6 +417,7 @@ int main(void)
 	test_translate();
 	test_settings();
 	test_strength();
+	test_bindings();
 	test_discovery();
 	puts("all tests passed");
 	return 0;

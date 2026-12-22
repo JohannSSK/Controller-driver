@@ -1,11 +1,37 @@
 #!/usr/bin/env python3
-"""Launcher: runs the app straight from the source tree."""
+"""Launcher: runs the app from the source tree.
+
+Uses the system PySide6 when it works. When it does not (not installed, or
+built for a different Qt minor version, which Arch can ship for a while), it
+restarts itself with a virtualenv that brings its own matching Qt.
+"""
 import os
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+VENVS = (os.environ.get("SHANWAN_VENV"),
+         "~/.local/share/shanwan-control/venv", "~/shanwan-venv")
+
+
+def use_venv():
+    for venv in filter(None, VENVS):
+        python = os.path.join(os.path.expanduser(venv), "bin", "python")
+        if os.path.exists(python) and subprocess.run(
+                [python, "-c", "import PySide6.QtWidgets, PySide6.QtNetwork"],
+                capture_output=True).returncode == 0:
+            os.execve(python, [python, os.path.realpath(__file__), *sys.argv[1:]],
+                      {**os.environ, "SHANWAN_IN_VENV": "1"})
+
+
 try:
     from shanwan_control.app import main
 except ImportError as error:
-    sys.exit(f"ShanWan Control needs PySide6 (Arch: sudo pacman -S pyside6 qt6-wayland): {error}")
+    if not os.environ.get("SHANWAN_IN_VENV"):
+        use_venv()
+    sys.exit(f"ShanWan Control cannot load PySide6: {error}\n"
+             "An 'undefined symbol ... Qt_6_PRIVATE_API' error means pyside6 and "
+             "qt6-base are at different versions.\n"
+             f"Fix without a system upgrade: sh "
+             f"{os.path.dirname(os.path.realpath(__file__))}/install.sh")
 sys.exit(main())

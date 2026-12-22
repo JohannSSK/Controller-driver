@@ -17,14 +17,15 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#define MAX_CLIENTS	4
+#define MAX_CLIENTS	8
 #define CTL_FDS		(1 + MAX_CLIENTS)
 
 struct client {
 	int fd;			/* -1 = free slot */
-	bool subscribed;
+	bool subscribed;	/* status and events */
+	bool wants_input;	/* and the live input stream */
 	size_t len;
-	char buf[2048];
+	char buf[16384];
 };
 
 static struct client clients[MAX_CLIENTS];
@@ -46,7 +47,7 @@ static void ctl_drop(struct client *c)
 __attribute__((format(printf, 2, 3)))
 static void ctl_send(struct client *c, const char *fmt, ...)
 {
-	char line[2304];
+	char line[16400];
 	va_list ap;
 	ssize_t sent;
 	int n;

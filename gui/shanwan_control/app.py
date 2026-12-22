@@ -1,6 +1,7 @@
 """Main window and pages."""
 import glob
 import os
+import subprocess
 import sys
 import time
 from functools import partial
@@ -14,61 +15,13 @@ from PySide6.QtWidgets import (
     QWidget)
 
 from . import profiles, theme
+from .pages import AutomationPage, ShortcutsPage
 from .client import SOCKET, Client
+from .ui import button, card, label, row, slider
 from .widgets import BUTTONS, LABELS, CurveView, PadView, StickView, TriggerBar
 
 SERVICE = "shanwan-ffd"
 OBSOLETE = ("usbcore.quirks=2563:", "usbhid.quirks=0x2563:")
-PHYSICAL = {name: name for name in BUTTONS}
-
-
-def label(text="", name=None, wrap=False):
-    w = QLabel(text)
-    if name:
-        w.setObjectName(name)
-    w.setWordWrap(wrap)
-    w.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-    return w
-
-
-def button(text, slot):
-    w = QPushButton(text)
-    w.clicked.connect(lambda _checked=False: slot())
-    return w
-
-
-def row(*widgets, stretch=True):
-    layout = QHBoxLayout()
-    for w in widgets:
-        layout.addWidget(w)
-    if stretch:
-        layout.addStretch()
-    return layout
-
-
-def card(title):
-    frame = QFrame(objectName="card")
-    layout = QVBoxLayout(frame)
-    layout.setContentsMargins(16, 14, 16, 16)
-    layout.setSpacing(10)
-    layout.addWidget(label(title, "heading"))
-    return frame, layout
-
-
-def slider(low, high, value, name):
-    s = QSlider(Qt.Orientation.Horizontal)
-    s.setRange(low, high)
-    s.setValue(value)
-    s.setAccessibleName(name)
-    number = QLabel(str(value))
-    number.setMinimumWidth(34)
-    s.valueChanged.connect(lambda v: number.setText(str(v)))
-    box = QWidget()
-    layout = QHBoxLayout(box)
-    layout.setContentsMargins(0, 0, 0, 0)
-    layout.addWidget(s, 1)
-    layout.addWidget(number)
-    return s, box
 
 
 def run(parent, program, args, done):
@@ -437,7 +390,7 @@ class MappingPage(QWidget):
         except (OSError, ValueError) as error:
             return self.notify(str(error))
         # one line, so the daemon accepts or rejects the profile as a whole
-        if self.settings.client.send("set " + " ".join(f"{k}={v}" for k, v in values.items())):
+        if self.settings.client.send("load " + " ".join(f"{k}={v}" for k, v in values.items())):
             self.notify(f"Applied profile “{name}”.")
 
     def delete(self):
@@ -500,6 +453,16 @@ class TuningPage(QWidget):
             grid.addWidget(frame, 1, column)
             self.cards.append(frame)
         outer.addLayout(grid)
+        frame, layout = card("Stick drift")
+        self.drift = label(wrap=True)
+        layout.addWidget(label("If a stick moves the view while you are not touching "
+                               "it, let go of both sticks and press Calibrate.",
+                               "muted", wrap=True))
+        layout.addWidget(self.drift)
+        layout.addLayout(row(
+            button("Calibrate centre", partial(self.settings.client.send, "calibrate")),
+            button("Clear calibration", self.clear_calibration)))
+        outer.addWidget(frame)
         outer.addLayout(row(button("Reset sticks and triggers", self.reset)))
         outer.addStretch()
         settings.listeners.append(self.show_settings)
@@ -536,6 +499,16 @@ class TuningPage(QWidget):
                                            for n in ("inner", "outer", "expo"))
                 self.sticks[side].set_zones(inner, outer_edge)
                 self.curves[side].set_curve(inner, outer_edge, expo)
+        if "left.cx" in values:
+            c = [values.get(f"{s}.{a}", "0") for s in ("left", "right") for a in ("cx", "cy")]
+            self.drift.setText(f"Correction in use: left {c[0]}, {c[1]}; "
+                               f"right {c[2]}, {c[3]}")
+
+    def clear_calibration(self):
+        for side in ("left", "right"):
+            self.settings.set(f"{side}.cx", 0)
+            self.settings.set(f"{side}.cy", 0)
+        self.settings.flush()
 
     def update_state(self, v):
         for side, p in (("left", "l"), ("right", "r")):
@@ -622,7 +595,8 @@ class LogsPage(QWidget):
 
 
 class Window(QMainWindow):
-    PAGES = ["Dashboard", "Input", "Rumble", "Mapping", "Tuning", "Logs"]
+    PAGES = ["Dashboard", "Input", "Rumble", "Mapping", "Shortcuts", "Tuning",
+             "Automation", "Logs"]
 
     def __init__(self, socket_path=SOCKET):
         super().__init__()
@@ -637,6 +611,8 @@ class Window(QMainWindow):
         self.rumble = RumblePage(self.client, self.settings)
         self.mapping = MappingPage(self.settings, self.notify)
         self.tuning = TuningPage(self.settings)
+        self.shortcuts = ShortcutsPage(self.settings, self.notify)
+        self.automation = AutomationPage(self.notify)
         self.logs = LogsPage(self.notify)
 
         central = QWidget()
@@ -668,7 +644,7 @@ class Window(QMainWindow):
         body.addLayout(header)
         self.stack = QStackedWidget()
         pages = [self.dashboard, self.input, self.rumble, self.mapping,
-                 self.tuning, self.logs]
+                 self.shortcuts, self.tuning, self.automation, self.logs]
         for i, (name, page) in enumerate(zip(self.PAGES, pages)):
             self.sidebar.addItem(name)
             scroll = QScrollArea(widgetResizable=True)
@@ -688,6 +664,8 @@ class Window(QMainWindow):
         self.client.status.connect(self.status)
         self.client.input.connect(self.live)
         self.client.error.connect(self.notify)
+        self.connected = False
+        self.settings.listeners.append(lambda _values: self.show_state())
 
         self.timer = QTimer(self, interval=2000)
         self.timer.timeout.connect(self.tick)
@@ -714,6 +692,8 @@ class Window(QMainWindow):
         self.title.setText(self.PAGES[index])
         if self.PAGES[index] == "Logs":
             self.logs.refresh()
+        elif self.PAGES[index] == "Automation":
+            self.automation.refresh()
 
     def tick(self):
         self.dashboard.refresh()
@@ -723,16 +703,22 @@ class Window(QMainWindow):
         if not up:
             self.state.setText(reason)
             self.input.update_state({})
-        for page in (self.rumble, self.mapping, self.tuning):
+        for page in (self.rumble, self.mapping, self.shortcuts, self.tuning):
             page.setEnabled(up)
 
     def status(self, values):
-        connected = values.get("connected") == "1"
-        self.state.setText("● Controller connected" if connected
-                           else "○ Controller unplugged")
+        connected = self.connected = values.get("connected") == "1"
+        self.show_state()
         self.dashboard.status(values)
         if not connected:
             self.input.update_state({})
+
+    def show_state(self):
+        text = ("● Controller connected" if self.connected
+                else "○ Controller unplugged")
+        if self.settings.values.get("desktop") == "1":
+            text += "  ·  DESKTOP MODE (games see an idle pad)"
+        self.state.setText(text)
 
     def live(self, values):
         self.input.update_state(values)
@@ -743,10 +729,20 @@ class Window(QMainWindow):
         self.statusBar().showMessage(message, 8000)
 
 
+def start_agent():
+    """The session helper keeps running after the window closes."""
+    helper = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                          "shanwan-agent")
+    subprocess.Popen(["python3", helper], start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL)
+
+
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("shanwan-control")
     app.setDesktopFileName("shanwan-control")    # Wayland app_id
     window = Window()
     window.show()
+    start_agent()
     return app.exec()

@@ -8,10 +8,10 @@ CONTROL_UID ?= $(or $(SUDO_UID),0)
 
 all: $(BIN)
 
-$(BIN): shanwan-ffd.c control.h settings.h
+$(BIN): shanwan-ffd.c control.h settings.h actions.h keys.h
 	$(CC) $(CFLAGS) -o $@ $< -lm
 
-test: tests.c shanwan-ffd.c control.h settings.h
+test: tests.c shanwan-ffd.c control.h settings.h actions.h keys.h
 	$(CC) $(CFLAGS) -Wno-unused-function -o tests tests.c -lm
 	./tests
 

@@ -5,8 +5,10 @@ import re
 from pathlib import Path
 
 NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9 _-]{0,39}")
-KEY = re.compile(r"[a-z0-9_]+(\.[a-z0-9_]+)?")
-VALUE = re.compile(r"[a-z0-9]+")
+# no spaces or newlines, so a profile cannot smuggle in another command
+KEY = re.compile(r"[a-z0-9_]+(\.[a-z0-9_+]+)?")
+VALUE = re.compile(r"[a-z0-9_:+/,]+")
+PER_PAD = (".cx", ".cy")          # drift correction is not part of a profile
 
 
 def directory():
@@ -28,6 +30,7 @@ def save(name, settings):
     path = _path(name)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
+    settings = {k: v for k, v in settings.items() if not k.endswith(PER_PAD)}
     tmp.write_text(json.dumps({"version": 1, "settings": settings}, indent=2) + "\n")
     tmp.replace(path)
 

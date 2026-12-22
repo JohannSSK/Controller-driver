@@ -78,9 +78,23 @@ class Sim:
             data = f.read()
         return [data[i:i + 8].hex(" ") for i in range(0, len(data), 8)]
 
+    def events(self, device="keys"):
+        """(type, code, value) written to the "keys" or "pad" uinput device."""
+        try:
+            with open(f"{self.root}/events.log") as f:
+                lines = [l.split() for l in f]
+        except FileNotFoundError:
+            return []
+        return [tuple(map(int, l[1:])) for l in lines
+                if len(l) == 4 and l[0] == device]
+
     def log(self):
         with open(f"{self.root}/daemon.log") as f:
             return f.read()
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.kill()
 
     def close(self):
         if self.pad is not None:
